@@ -3,7 +3,7 @@
   "id": "advisor",
   "name": "Advisor",
   "version": "0.1.0",
-  "description": "An example openHop plugin made from openhop-plugin-starter.",
+  "description": "Reviews a MeshCore repeater you operate over the mesh and suggests settings to change. Advice only; never sees your password or changes the repeater.",
   "runtime": {
     "type": "python",
     "entrypoint": "openhop-advisor"

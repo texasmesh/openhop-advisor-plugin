@@ -1,21 +1,12 @@
-# The About tab and SBOM source for this plugin (contract: docs/ABOUT.md).
-#
-# This file describes the template's example plugin, Advisor, which is accurate as it
-# stands. When you make your own plugin, edit every line marked EDIT, and keep the file in step
-# with docs/ATTRIBUTION.md. scripts/rename.py already replaces the plugin name and the GitHub
-# repository in it.
-#
-# Don't list Python packages here: the SBOM lists them. Vendored meshkit is added automatically
-# from <pkg>/_vendor/meshkit/VENDORED.json.
+# The About tab and SBOM source for Advisor (contract: docs/ABOUT.md).
+# Keep it in step with docs/ATTRIBUTION.md. Python packages come from the SBOM: don't list them here.
 
-# The example talks to no outside services. EDIT: delete this line if you add [[services]] below.
+# Advisor talks to no outside services: only openHop on this repeater and the mesh.
 services = []
 
 [plugin]
-# EDIT: one paragraph, what your plugin does.
-summary = "Advisor is the example plugin of openhop-plugin-starter, a template for openHop Repeater plugins. Its page has a Ping the service button and a greeting setting; the service reads its config, answers the ping and reports its status. It talks to nothing outside this repeater."
-# EDIT: your repository's name. Keep it the same as the line in LICENSE.
-copyright = "Copyright (c) 2026 openhop-plugin-starter contributors"
+summary = "Advisor reviews a MeshCore repeater you operate, over the mesh, and tells you what to change: noise floor, channel load, neighbours, delays, flood limits, duty cycle and more, with the commands to run. It uses its own openHop companion (bound to 127.0.0.1, never advertises). Reviews are guest by default; an admin review for settings is opt-in, and afterwards Advisor removes its own access. It never changes configuration, never sees your password, and contacts nothing outside openHop and the mesh."
+copyright = "Copyright (c) 2026 openhop-advisor-plugin contributors"
 license = "MIT"
 
 [[links]]
@@ -34,23 +25,21 @@ url = "https://github.com/zfouts/openhop-advisor-plugin/blob/main/CHANGELOG.md"
 label = "Report an issue"
 url = "https://github.com/zfouts/openhop-advisor-plugin/issues"
 
-# EDIT: once your plugin is in a catalogue, link to it, for example:
-# [[links]]
-# label = "openCatalog catalogue (zfouts/opencatalog)"
-# url = "https://github.com/zfouts/opencatalog"
+[[egress]]
+to = "openHop on this repeater (the page's requests to its API, with your openHop sign-in; stays on this machine)"
+what = "Create, list and remove Advisor's companion; the list of heard repeaters; the repeater's password in one login request, which Advisor never sees or stores"
+when = "When you use Connect, Remove, Rotate key, the repeater list or the login"
 
-# EDIT: one [[services]] table per outside service your plugin or its page talks to, with the
-# attribution and terms it asks for. The example talks to none. A filled-in example:
-# [[services]]
-# name = "OpenStreetMap tiles"
-# used_for = "Map tiles (opt-in)"
-# terms = "Map data © OpenStreetMap contributors (ODbL); tile usage policy"
-# url = "https://operations.osmfoundation.org/policies/tiles/"
-# (and delete the "services = []" line at the top of this file).
+[[egress]]
+to = "Advisor's own companion in openHop (TCP on 127.0.0.1, port 5001-5099; stays on this machine)"
+what = "Companion frames carrying the mesh requests below"
+when = "During a review, and when retrying an access removal"
 
-# EDIT: "What leaves the repeater": one row per destination, from your code, including your
-# page's requests from the browser. Say exactly what is sent and when. Keep the last row only
-# if it is true.
+[[egress]]
+to = "The repeater you chose, over the mesh (radio)"
+what = "Short encrypted requests: login, status, telemetry, neighbours, owner info and, in an admin review, read-only settings commands. After an admin review, setperm <Advisor's own key> 0, which removes Advisor's own access (the only write). Up to 45 requests per review; one review at a time, 6 per hour, one per repeater per 10 minutes"
+when = "Only while you run a review, and when retrying an access removal"
+
 [[egress]]
 to = "openHop's plugin manager on this repeater (local socket plugin-manager.sock)"
 what = "A status request for Advisor itself. Stays on this machine."
@@ -61,7 +50,6 @@ to = "Anywhere else"
 what = "Nothing else; no telemetry. The page loads nothing from other sites."
 when = "Never"
 
-# Things pip doesn't see: fonts, artwork, data, and code you copied in by hand.
 [[bundled]]
 name = "Michroma"
 kind = "font"
@@ -70,22 +58,28 @@ url = "https://github.com/googlefonts/Michroma-font"
 license_file = "ui/fonts/OFL.txt"
 notes = "Page and panel titles (ui/fonts/Michroma-Regular.ttf). Copyright 2011 The Michroma Project Authors."
 
-# EDIT: replace ui/icon.png with your own, and say here where it came from (made for this
-# project, generated, commissioned, or third-party with its license).
 [[bundled]]
 name = "Advisor icon"
 kind = "artwork"
 license = "MIT"
 url = "https://github.com/zfouts/openhop-advisor-plugin/blob/main/ui/icon.png"
-notes = "ui/icon.png. The template's placeholder icon (a plug); part of this project, under its license. Replace it with your own."
+notes = "ui/icon.png. The starter template's placeholder icon (a plug); part of this project, under its license."
 
-# EDIT: credit what your plugin builds on. After renaming, add the template too:
-# text "openhop-plugin-starter, the template this plugin was made from.", with the template's
-# GitHub address as url (rename.py rewrites that address in every file, so add it afterwards).
+[[acknowledgements]]
+text = "MeshCore firmware (MIT), whose source Advisor's rules are based on (checked at repeater-v1.19.0), and whose protocols Advisor speaks."
+url = "https://github.com/meshcore-dev/MeshCore"
+
 [[acknowledgements]]
 text = "openHop Repeater (openhop-dev). Advisor is one of its plugins."
 url = "https://github.com/openhop-dev"
 
-# EDIT: adapt if your plugin needs more (for example, if it installs other plugins).
+[[acknowledgements]]
+text = "openhop-plugin-starter, the template this plugin was made from."
+url = "https://github.com/zfouts/openhop-plugin-starter"
+
+[[acknowledgements]]
+text = "Inspiration: the Repeater Tuning Advisor at meshcore.nexus/tuner. No code or data from it is used (it publishes no licence); its ideas were checked against the firmware source and several were corrected."
+url = "https://meshcore.nexus/tuner"
+
 [disclaimer]
-text = "Advisor is open-source software under the MIT license, provided as is, with no warranty, and we aren't responsible for what happens when you run it. We test it and run it ourselves, but we're human: mistakes happen, and any software can have bugs or security holes nobody has found yet. openHop plugins aren't sandboxed. They run with your repeater's full permissions, so do your own checks before you install anything. If you install plugins from a catalogue, whoever controls it decides what your repeater installs, so only use one run by someone you trust. We're not affiliated with or endorsed by the openHop project."
+text = "Advisor is open-source software under the MIT license, provided as is, with no warranty, and we aren't responsible for what happens when you run it. We test it and run it ourselves, but we're human: mistakes happen, and any software can have bugs or security holes nobody has found yet. Advisor gives advice only and never changes a repeater's configuration; you are responsible for operating your radio legally, including any duty-cycle limits on your band. openHop plugins aren't sandboxed. They run with your repeater's full permissions, so do your own checks before you install anything. If you install plugins from a catalogue, whoever controls it decides what your repeater installs, so only use one run by someone you trust. We're not affiliated with or endorsed by the openHop project or MeshCore."

@@ -1,0 +1,124 @@
+"""Rules: pure functions that turn a review snapshot into findings (docs/DESIGN.md "Rules").
+
+Each rule takes the snapshot and returns zero or more findings. `run_rules` runs them all in
+RULE_ORDER, turns a rule that raises into one `unknown` finding, drops any command that doesn't
+match a COMMAND_TEMPLATES regex (A10), and sorts the result for the page.
+"""
+
+from __future__ import annotations
+
+import logging
+import statistics
+from typing import Callable
+
+from ..contracts import (
+    RULE_ORDER, SEVERITY_ORDER, Finding, Snapshot, command_is_allowed,
+)
+from . import health, load, radio, settings
+from .common import counters, field_values, finding, fmt_version, fw_version, recent_neighbours
+
+__all__ = ["run_rules", "start_here", "summary"]
+
+logger = logging.getLogger(__name__)
+
+Rule = Callable[[Snapshot], list[Finding]]
+
+_RULES: dict[str, Rule] = {
+    "data": health.data,
+    "permissions": settings.permissions,
+    "repeat": settings.repeat,
+    "radio-saved": settings.radio_saved,
+    "noise-floor": radio.noise_floor,
+    "decode-errors": load.decode_errors,
+    "channel-load": load.channel_load,
+    "tx-load": load.tx_load,
+    "err-flags": load.err_flags,
+    "busy-wait": load.busy_wait,
+    "tx-queue": load.tx_queue,
+    "neighbours": radio.neighbours,
+    "link-margin": radio.link_margin,
+    "colocated": radio.colocated,
+    "prefix-collision": radio.prefix_collision,
+    "txdelay": settings.txdelay,
+    "direct-txdelay": settings.direct_txdelay,
+    "rxdelay": settings.rxdelay,
+    "flood-max": settings.flood_max,
+    "flood-advert": settings.flood_advert,
+    "duty-cycle": settings.duty_cycle,
+    "loop-detect": settings.loop_detect,
+    "agc": settings.agc,
+    "battery": health.battery,
+    "clock": health.clock,
+    "firmware": health.firmware,
+}
+assert tuple(_RULES) == RULE_ORDER, "every rule in RULE_ORDER needs exactly one function"
+
+_RANK = {rule_id: i for i, rule_id in enumerate(RULE_ORDER)}
+TITLE_MAX = 80
+
+
+def _checked(rule_id: str, f: Finding) -> Finding:
+    """A10: keep only commands that match a template; log (never show) the rest."""
+    kept = []
+    for cmd in f["commands"]:
+        if isinstance(cmd, str) and command_is_allowed(cmd):
+            kept.append(cmd)
+        else:
+            logger.error("rule %s produced a command outside the templates; dropped", rule_id)
+    f["commands"] = kept
+    if len(f["title"]) > TITLE_MAX:
+        f["title"] = f["title"][:TITLE_MAX - 1] + "…"
+    return f
+
+
+def _run_one(rule_id: str, snapshot: Snapshot) -> list[Finding]:
+    try:
+        kept = []
+        for f in _RULES[rule_id](snapshot):
+            if f["severity"] not in SEVERITY_ORDER:
+                raise ValueError(f"unknown severity from {rule_id}")
+            kept.append(_checked(rule_id, f))
+        return kept
+    except Exception:
+        logger.exception("rule %s failed", rule_id)
+        return [finding(
+            "data", "unknown", f"Rule {rule_id} could not run",
+            "Part of the snapshot had a shape this check did not expect, so it was skipped."
+            " The other checks still ran.", basis="rule error")]
+
+
+def run_rules(snapshot: Snapshot) -> list[Finding]:
+    out: list[Finding] = []
+    for rule_id in RULE_ORDER:
+        out.extend(_run_one(rule_id, snapshot))
+    out.sort(key=lambda f: (SEVERITY_ORDER[f["severity"]], _RANK.get(f["id"], len(_RANK))))
+    return out
+
+
+def start_here(findings: list[Finding]) -> dict:
+    for severity in ("problem", "check"):
+        for f in findings:
+            if f["severity"] == severity:
+                return {"severity": severity, "title": f["title"], "finding_id": f["id"]}
+    title = "Nothing to change"
+    if any(f["severity"] == "unknown" for f in findings):
+        title += ", but some of the picture is missing"
+    return {"severity": "fine", "title": title, "finding_id": None}
+
+
+def summary(snapshot: Snapshot) -> dict:
+    noise = [v for v in field_values(snapshot, "noise_floor") if v != 0]
+    rx = counters(snapshot, [], base="rx_air_s")
+    tx = counters(snapshot, [], base="tx_air_s")
+    recent = recent_neighbours(snapshot)
+    uptime = field_values(snapshot, "uptime_s")
+    v = fw_version(snapshot)
+    return {
+        "noise_floor_dbm": statistics.median(noise) if noise else None,
+        "rx_share": round(rx["rx_air_s"].share, 4) if rx else None,
+        "tx_share": round(tx["tx_air_s"].share, 4) if tx else None,
+        "neighbours_recent": len(recent) if recent is not None else None,
+        "firmware": fmt_version(v) if v else None,
+        "uptime_s": uptime[-1] if uptime else None,
+        "role": snapshot.get("role"),
+    }

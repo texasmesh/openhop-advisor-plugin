@@ -1,85 +1,87 @@
-# openHop plugin facts
+# Advisor operator guide
 
-What trips people up when writing a plugin for an openHop Repeater, with what to do about each and where this starter already does it. Facts marked "per openHop 1.1.5" come from reading that release; the starter's code does not encode them, so check them again if you target a newer openHop. `tests/openhop_fake.py` documents, line by line, the openHop source each of its behaviours was copied from.
+How to review a MeshCore repeater with Advisor, read the findings, and fix what it finds. For what Advisor is and how it protects your repeater, see the [README](../README.md).
 
-Names below use the template's own (`advisor/`); after `scripts/rename.py` they carry your package name.
+## Before you start
 
-## 1. There is no plugin SDK, and no sandbox
+- openHop Repeater 1.1.4 or newer, with Advisor installed and enabled (see the README).
+- A MeshCore repeater that you operate, that openHop has heard advertise (or whose public key you have).
+- For an admin review, that repeater's admin password. A guest review needs only the guest password, if the repeater has one.
 
-A plugin is a process. openHop gives it two environment variables: `OPENHOP_PLUGIN_ID` and `OPENHOP_PLUGIN_DATA`, the plugin's data directory, which is also its working directory (per openHop 1.1.5). It runs as the same OS user as openHop, with that user's full permissions. Nothing is sandboxed.
+Advisor reviews remote repeaters only. It never reviews the repeater it runs on.
 
-**Do:** read only those two variables, keep your files under the data directory, and write code you would trust with the repeater's own account. Install only plugins you trust.
+## Set up (once)
 
-**Starter:** `advisor/main.py` takes the data directory from `OPENHOP_PLUGIN_DATA`; `docs/CONTRACT.md` lists the runtime environment.
+1. Open Advisor from openHop's **Plugins** page.
+2. Choose **Connect**. Advisor asks openHop to create its own companion, named `Advisor`, bound to `127.0.0.1` on a free port. It never advertises on the mesh.
+3. If the page says a restart is required, restart openHop and reload the page.
 
-## 2. Config is one file that openHop rewrites whole
+**Rotate key** gives the companion a new identity, and **Remove** deletes it. Both warn you first if Advisor still has admin access to a repeater (see [the banner](#the-admin-access-banner)), because the old key is the one the repeater trusts.
 
-Settings live in `<data>/config.json`. When your page saves, openHop writes the whole file; it does not merge, and the last writer wins. The page also triggers actions this way: it saves a `_cmd` into the config, and the service answers in `runtime.json` (the page reads it through `/api/plugins/runtime`).
+## Run a review
 
-**Do:** always read the saved config, change it, and save all of it back. Give each command a unique id, run each id once, and keep the processed ids on disk. Write `runtime.json` atomically (write a temp file, then rename).
+1. **Pick the repeater.** Advisor lists the repeaters openHop heard in the last 7 days. Type in the filter box to narrow the list. The page shows the full 64-character public key with the first 8 characters emphasised. Check them against your repeater. The page warns if two repeaters share a name, or if a name you reviewed before now has a different key.
+2. **Choose the window.** Advisor samples the repeater's status for 1, 5 or 30 minutes. Longer windows give steadier rates. The page shows the airtime a review will use before you start.
+3. **Choose the kind of review.**
+   - **Guest** (the default) reads status, neighbours, telemetry and owner info.
+   - **Admin** also reads the repeater's settings, so more rules can run. Advisor removes its own access afterwards.
+4. **Enter the password and start.** The password goes from the page straight to openHop's login endpoint. Advisor never sees it.
+5. **Wait.** The page shows progress and an estimate. **Cancel** stops the review at any point. After an admin review, whether it finishes, fails or is cancelled, Advisor removes its own access last.
 
-**Starter:** `ui/js/api.js` (`fetchConfig`, `postConfig`, `sendCmd`) never saves a partial config and waits for a pending `_cmd`; `advisor/service.py` runs each `_cmd` id once (`mailbox.json`) and writes `runtime.json` atomically. The shapes are in `docs/CONTRACT.md`.
+A review sends up to 45 short requests over the mesh. Advisor runs one review at a time, at most 6 an hour, and at most one per repeater every 10 minutes.
 
-## 3. The plugin-manager socket
+## Read the findings
 
-openHop's plugin manager listens on a Unix socket, `<state>/plugin-manager.sock`. A plugin's data dir is `<state>/plugins/<id>/data`, so the socket is three levels up from it. The protocol is newline-delimited JSON, one request per connection: send `{"id": 1, "op": "status", "plugin_id": "..."}` and read one line back, `{"id", "ok": true, "result": ...}` or `{"id", "ok": false, "error": ...}`. There is no authentication; anyone who can open the socket can use it. Two traps (per openHop 1.1.5): `list` replies `{"plugins": [...]}`, not a bare list, and the `state` values are UPPERCASE (`RUNNING`, `STOPPED`, `FAILED`...). When the socket path would be longer than 92 characters, openHop binds one in the temp directory instead.
+The report starts with a **Start here** line: the first problem, else the first check, else "Nothing to change". Findings follow, most serious first.
 
-**Do:** use a short timeout, make the call from a thread so a slow manager cannot stall your loop, and never put openHop's raw error text in your UI (it can contain paths).
+| Severity | Meaning |
+|---|---|
+| **Problem** | Something is very likely wrong, such as forwarding turned off. |
+| **Check** | Worth a look. It may be fine for your site. |
+| **Unknown** | Advisor couldn't tell: the data was missing, the firmware is too old, or the review was guest and the rule needs settings. |
+| **Fine** | Checked, and nothing to do. |
 
-**Starter:** `advisor/manager.py` implements all of this, including the long-path fallback and an `OPENHOP_PLUGIN_SOCKET` override. `tests/openhop_fake.py` is a fake manager for tests.
+Each finding gives a plain explanation, the evidence (the numbers behind it), and where the rule comes from: a firmware source file, or a **rule of thumb**. Rule-of-thumb findings use a threshold that is judgement, not a firmware fact. Treat them as hints.
 
-## 4. Stopping: SIGTERM, then SIGKILL after 5 seconds
+Where a fix is a setting, the finding shows the command, for example `set txdelay 0.5`. Copy it and run it yourself on the repeater's CLI, through a login, a serial connection or the repeater's own app. Advisor never runs it for you. To see the effect, run another review afterwards.
 
-openHop stops a plugin by sending SIGTERM to its process group and SIGKILL 5 seconds later. A thread stuck in a blocking call must not delay your exit, and a normal Python `asyncio.run()` waits for such threads. Also, if your plugin restarts its own id through the manager, openHop kills you before the call returns: write anything you need to keep first.
+Advisor gives advice only. Some settings affect legal operation: you are responsible for your radio staying within the rules for your band, including duty-cycle limits, whatever Advisor suggests.
 
-**Do:** handle SIGTERM, finish quickly, and exit with `os._exit` after flushing logs if a clean stop stalls. Persist results before you ask for a restart.
+## The admin access banner
 
-**Starter:** `advisor/main.py` stops the service on SIGTERM, starts a 0.9 second watchdog, and leaves with `os._exit` rather than joining threads.
+MeshCore remembers an admin login by saving the logging-in key as a permanent admin. After an admin review Advisor runs `setperm <its own key> 0` on the repeater to delete that entry. It does not trust the repeater's "OK". It logs in again with a blank password to confirm, and keeps a ledger until it has.
 
-## 5. Reinstalling the same version changes nothing
+If the page shows **Advisor still has admin on <repeater>**, the removal isn't confirmed yet. Advisor retries when the service starts and before each review. To remove access by hand, run this on the repeater's CLI, with the key the banner shows:
 
-Installing a version that is already installed does not replace the Python code: openHop reuses the plugin's virtualenv, and pip skips a wheel whose version is already there (per openHop 1.1.5). Your edits will not show up.
+```
+setperm <advisor key> 0
+```
 
-**Do:** bump the version for every build you install, even a throwaway test build. See point 10 for which versions to use.
+Then choose to retry on the page, or just run another review. The banner clears when a blank-password login is refused or comes back non-admin.
 
-**Starter:** `python scripts/set_version.py 0.1.1-rc.1` changes pyproject, the manifest and `__version__` together.
+## History and forgetting
 
-## 6. Your page is same-origin with openHop's admin UI
+Each finished review is kept in Advisor's data folder: its snapshot and findings, at most 20 per repeater and 500 in all, oldest dropped first. Open a repeater's history to compare reviews. The file is readable only by the user openHop runs as.
 
-openHop serves the plugin page from its own origin, to a signed-in administrator. So the page can call openHop's API (`/api/stats` and the rest) with the user's session, and any script injection into your page is an administrator takeover.
+- **Forget** on a repeater deletes that repeater's history.
+- **Forget all** deletes everything.
 
-**Do:** never build HTML from strings and never use `innerHTML`. Set text with `textContent`. Ship a strict Content-Security-Policy, with no inline script or style and no CDN. Treat everything the service or the network returns as untrusted.
+The password is never kept. The repeater's location, if it reports one, is dropped before anything is stored.
 
-**Starter:** `ui/index.html` carries the CSP (`default-src 'self'`, no inline anything). `ui/js/api.js` provides `h()`, the only way the page makes DOM: text goes in as text, and `on*`, `style` and `srcdoc` attributes are refused. `str()` bounds every string from the service.
+## Troubleshooting
 
-## 7. API tokens are administrator-equivalent
+**My repeater isn't in the list.** openHop has to have heard its advert in the last 7 days. Paste its 64-character public key into the **paste public key** field instead. Advisor then needs a route to it, so a repeater that is out of range will time out.
 
-An openHop API token can do whatever an administrator can. A background process gets none from openHop (per openHop 1.1.5).
+**Login failed.** Check the password and that you chose the right review kind: an admin review needs the admin password. A wrong password and an unreachable repeater look the same from here. Check the key too: Advisor logs in only to the exact key you picked.
 
-**Do:** design so the plugin does not need one. If you feel you must ask operators to paste a token, think hard first: you would be storing an administrator credential in a plain file, and the plugin runs unsandboxed. The page does not need one either, because the session cookie is enough.
+**"Another client took the companion."** Something else connected to Advisor's companion port while a review ran. Advisor stops, and keeps its ledger if the review was an admin one. Nothing else should use that port. Check what is on it, then retry. If you rotated the key or removed the companion mid-review, this is expected.
 
-**Starter:** the service uses no token. `getToken()` in `ui/js/api.js` only forwards a bearer token the page already has, for openHop setups that want one on page requests.
+**Firmware too old.** Some checks need newer firmware: noise floor 1.7.0, receive errors 1.12.0, loop detection 1.14.0, scoped flood limits 1.16.0. Older repeaters show those findings as unknown. Advisor does not check for new firmware.
 
-## 8. Wheel layout: manifest and UI go in `share/`
+**Everything under settings is unknown.** The review was a guest review. Run an admin review to check settings.
 
-openHop finds a plugin's manifest and serves its UI from `share/openhop/plugins/<id>/` inside the installed wheel. You put them there with `[tool.setuptools.data-files]` in `pyproject.toml`, and that table needs one line per UI subdirectory. Add `ui/img/` without a line and the wheel builds fine, but those files are silently missing at runtime.
+**A review won't start.** Advisor allows one review at a time, 6 an hour, and one per repeater every 10 minutes. The page says which limit you hit and when it clears.
 
-**Do:** when you add a `ui/` subdirectory, add a line for it, then run the check.
+**Some steps say they are missing.** A step that gets no reply is skipped and listed as missing, and the review continues. After 3 timeouts in a row Advisor gives up on that phase. A weak or busy link causes this. Try again later.
 
-**Starter:** the data-files table in `pyproject.toml` has a line for `ui/`, `ui/css`, `ui/js` and `ui/fonts`. `python scripts/check_wheel_ui.py dist/<wheel>` fails if any file under `ui/` is not in the wheel; CI runs it on every build.
-
-## 9. Follow the openHop theme
-
-openHop keeps the user's theme in the `openhop_theme` cookie, on the same origin as your page, and sets `data-theme` (and a `dark` class for every theme but `light`) on `<html>`. There are 10 themes: `light`, `dark`, `midnight`, `cyberpunk`, `dracula`, `nord`, `forest`, `synthwave`, `hacker`, `amoled`.
-
-**Do:** read the cookie before first paint, set the same attributes, and re-read when the tab regains focus so a change made in openHop follows you. Style with CSS variables, not fixed colours.
-
-**Starter:** the top of `ui/js/api.js` (`applyTheme`) does this; `ui/css/app.css` defines openHop's colour tokens for every theme.
-
-## 10. Version ordering
-
-The manifest version must look like `X.Y.Z`, optionally followed by `-pre` or `+build` (`scripts/set_version.py` checks this against the pattern openHop validates with). `X.Y.Z+edge.N` sorts above `X.Y.Z` (per openHop 1.1.5), so an edge build you installed by hand makes the real `X.Y.Z` release look older, and openHop will not offer it as an update. `X.Y.Z-rc.N` sorts below `X.Y.Z`.
-
-**Do:** for test builds you install yourself, use pre-release versions such as `0.2.0-rc.1`, then `0.2.0-rc.2`. Reserve the `+edge.N` form for CI's rolling `edge` release, and do not hand-install it on a repeater you want to keep tracking releases.
-
-**Starter:** `scripts/set_version.py` stamps a version into all three places; the workflow uses it to stamp `+edge.N` on `main` builds, and refuses to publish a tagged release whose version does not match the tag.
+**The page says Advisor still has admin.** See [the banner](#the-admin-access-banner).

@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "openhop-advisor-plugin"
 version = "0.1.0"
-description = "An example openHop plugin made from openhop-plugin-starter"
+description = "Reviews a MeshCore repeater you operate over the mesh and suggests settings to change. Advice only; never sees your password or changes the repeater."
 readme = "README.md"
 requires-python = ">=3.10"
 license = "MIT"
@@ -39,7 +39,7 @@ include = ["advisor*"]
 [tool.openhop-starter]
 repository = "zfouts/openhop-advisor-plugin"
 category = "utility"
-tags = ["example", "starter"]
+tags = ["meshcore", "repeater", "diagnostics", "tuning"]
 logo = "ui/icon.png"
 
 [tool.pytest.ini_options]

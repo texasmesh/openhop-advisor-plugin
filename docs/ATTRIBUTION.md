@@ -1,58 +1,35 @@
 # Licenses and attribution
 
-<!--
-  EDIT: this file describes the template's example plugin, Advisor, and is accurate as
-  it stands. When you make your own plugin, rewrite every section marked EDIT from your code,
-  and keep it in step with about/about.toml (the About tab's source; see docs/ABOUT.md).
-  scripts/rename.py already replaces the plugin name and the GitHub repository here.
--->
-
 Advisor is free software under the [MIT License](../LICENSE).
-<!-- EDIT: your repository's name, as in LICENSE. -->
-Copyright (c) 2026 openhop-plugin-starter contributors.
+Copyright (c) 2026 openhop-advisor-plugin contributors.
 
 The plugin page shows the same information on its **About** tab, from
-[`about/about.toml`](../about/about.toml).
+[`about/about.toml`](../about/about.toml). Keep the two in step.
 
 ## Data and services
 
-<!--
-  EDIT: one row per outside service your plugin or its page talks to, with the
-  attribution and terms it asks for. For example:
-  | [OpenStreetMap tiles](https://www.openstreetmap.org/) | Map tiles (opt-in) | Map data © [OpenStreetMap contributors](https://www.openstreetmap.org/copyright) (ODbL); [tile usage policy](https://operations.osmfoundation.org/policies/tiles/) |
--->
-
-Advisor talks to no outside services.
+Advisor talks to no outside services. It uses openHop's local API on this repeater (to create its companion, list the repeaters openHop has heard, and send your login) and the mesh itself. It does not contact CoreScope, GitHub or any other site, and it uses no third-party data.
 
 ## What leaves the repeater
 
-<!--
-  EDIT: one row per destination, from your code, including requests your page makes from
-  the browser. Say exactly what is sent and when. Keep "Nothing else; no telemetry" only
-  if it is true.
--->
-
-Nothing is sent anywhere unless a feature that needs it is in use. No
-telemetry.
-
 | To | What is sent | When |
 |---|---|---|
-| openHop's plugin manager on this repeater (local socket `plugin-manager.sock`) | A status request for Advisor itself. Stays on this machine. | Every `status_every_s` (default 30 seconds) |
+| openHop on this repeater (the page's requests to its API, with your openHop sign-in; stays on this machine) | Create, list and remove Advisor's companion; the list of heard repeaters; the repeater's password, in one login request, which Advisor never sees or stores | When you use Connect, Remove, Rotate key, the repeater list or the login |
+| Advisor's own companion in openHop (TCP on 127.0.0.1, a port from 5001 to 5099; stays on this machine) | Companion frames: the requests below | During a review, and when retrying an access removal |
+| The repeater you chose, over the mesh (radio) | Short encrypted requests: login, status, telemetry, neighbours, owner info and, in an admin review, read-only settings commands. After an admin review, `setperm <Advisor's own key> 0`, which removes Advisor's access. Up to 45 requests per review | Only while you run a review, and when retrying an access removal |
+| openHop's plugin manager on this repeater (local socket `plugin-manager.sock`; stays on this machine) | A status request for Advisor itself | Every `status_every_s` (default 30 seconds) |
 
-Nothing else; no telemetry. The page loads nothing from other sites.
+Nothing else; no telemetry. The page loads nothing from other sites. Any radio transmission is visible to anyone listening on your mesh frequency, as all mesh traffic is, though the contents are encrypted.
 
 ## Software
 
-<!-- EDIT: name your direct dependencies and their licenses (from each package's metadata). -->
+Advisor's service uses only the Python standard library; `pyproject.toml` lists no runtime dependencies. The full list of what ships, with versions and licenses, is in the SBOM (`sbom.cdx.json`, CycloneDX) attached to each [release](https://github.com/zfouts/openhop-advisor-plugin/releases) and summarised on the About tab.
 
-Advisor has no Python dependencies: its service uses only the Python
-standard library. The full list of what ships, with versions and licenses, is
-in the SBOM (`sbom.cdx.json`, CycloneDX) attached to each
-[release](https://github.com/zfouts/openhop-advisor-plugin/releases) and
-summarised on the About tab.
+Advisor runs as a plugin of openHop Repeater ([openhop-dev](https://github.com/openhop-dev)).
 
-Advisor runs as a plugin of openHop Repeater
-([openhop-dev](https://github.com/openhop-dev)).
+## Rules and firmware
+
+Advisor's rules are written from the MeshCore firmware source ([meshcore-dev/MeshCore](https://github.com/meshcore-dev/MeshCore), MIT License), checked at `repeater-v1.19.0`. No firmware code is included. Each finding names its basis, and thresholds that are judgement rather than firmware fact are labelled "rule of thumb".
 
 ## Fonts
 
@@ -63,38 +40,29 @@ loads no web fonts or scripts from other sites.
 
 ## Icon
 
-<!--
-  EDIT: replace ui/icon.png with your own, and say where it came from: made for this
-  project, generated, commissioned, or third-party with its license.
--->
-
-The icon (`ui/icon.png`) is the template's placeholder (a plug). It is part of
-this project, under its license. Replace it with your own.
+The icon (`ui/icon.png`) is the starter template's placeholder (a plug). It is part of this project, under its license.
 
 ## Acknowledgements
 
-<!--
-  EDIT: credit what your plugin builds on. After renaming, add the template too:
-  "openhop-plugin-starter, the template this plugin was made from", linked to the
-  template's GitHub page (rename.py rewrites that address in every file, so add it
-  afterwards).
--->
-
-- [openHop Repeater](https://github.com/openhop-dev). Advisor is one of
-  its plugins.
+- [MeshCore](https://github.com/meshcore-dev/MeshCore) (MIT), whose firmware source Advisor's rules are based on, and whose companion and repeater protocols Advisor speaks.
+- [openHop Repeater](https://github.com/openhop-dev). Advisor is one of its plugins.
+- [openhop-plugin-starter](https://github.com/zfouts/openhop-plugin-starter), the template this plugin was made from.
+- Inspiration: the idea of a repeater tuning advisor comes from the Repeater Tuning Advisor at [meshcore.nexus/tuner](https://meshcore.nexus/tuner). No code or data from it is used, as it publishes no licence. Its ideas were checked against the firmware source, and several were corrected.
 
 ## Disclaimer
-
-<!-- EDIT: adapt if your plugin needs more (for example, if it installs other plugins). -->
 
 Advisor is open-source software under the MIT license, provided as is,
 with no warranty, and we aren't responsible for what happens when you run it.
 We test it and run it ourselves, but we're human: mistakes happen, and any
 software can have bugs or security holes nobody has found yet.
 
+Advisor gives advice only. It never changes a repeater's configuration, and
+what you set is up to you. You are responsible for operating your radio
+legally, including any duty-cycle limits on your band.
+
 openHop plugins aren't sandboxed. They run with your repeater's full
 permissions, so do your own checks before you install anything. If you install
 plugins from a catalogue, whoever controls it decides what your repeater
 installs, so only use one run by someone you trust.
 
-We're not affiliated with or endorsed by the openHop project.
+We're not affiliated with or endorsed by the openHop project or MeshCore.
