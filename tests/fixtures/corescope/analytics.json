@@ -1,0 +1,7 @@
+{"node": {"public_key": "dddd9b0a1c2e3f405162738495a6b7c8d9e0f1a2b3c4d5e6f708192a3b4c5d6e"}, "timeRange": {"from": "2026-12-08T10:00:00Z", "to": "2026-12-15T10:00:00Z", "days": 7},
+ "activityTimeline": [], "snrTrend": [], "packetTypeBreakdown": [], "observerCoverage": [], "hopDistribution": [], "peerInteractions": [], "uptimeHeatmap": [],
+ "heardBy": [
+  {"observer_id": "AB12CD34EF5600112233445566778899AABBCCDDEEFF00112233445566778899", "observer_name": "North Obs", "count": 30, "medianSnr": 6.0, "p10Snr": 2.0, "p90Snr": 9.0, "recentMedianSnr": 4.0, "earlierMedianSnr": 8.0},
+  {"observer_id": "0011aabbccdd00112233445566778899aabbccddeeff00112233445566778899", "observer_name": "South Obs", "count": 10, "medianSnr": -2.0, "p10Snr": -6.0, "p90Snr": 1.0, "recentMedianSnr": -4.0, "earlierMedianSnr": -1.0},
+  {"observer_id": "c0ffee", "observer_name": "Sparse", "count": 2, "medianSnr": 1.0, "p10Snr": null, "p90Snr": null, "recentMedianSnr": null, "earlierMedianSnr": null}],
+ "computedStats": {"availabilityPct": 99.0, "longestSilenceMs": 0, "longestSilenceStart": null, "signalGrade": "B", "snrMean": 4.0, "snrStdDev": 2.0, "relayPct": 10.0, "totalPackets": 100, "uniqueObservers": 3, "uniquePeers": 4, "avgPacketsPerDay": 14.0}}

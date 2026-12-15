@@ -395,7 +395,7 @@ CORESCOPE_PATHS: dict[str, str] = {
     "reach": "/api/nodes/{key}/reach?days=7",
     "neighbors": "/api/nodes/{key}/neighbors",
     "analytics": "/api/nodes/{key}/analytics?days=7",
-    "observer_metrics": "/api/observers/{key}/metrics?resolution=1h",
+    "observer_metrics": "/api/observers/{key}/metrics?resolution=1h&since={since}",
     "battery": "/api/nodes/{key}/battery?days=7",
     "clock_skew": "/api/nodes/{key}/clock-skew",
     "node": "/api/nodes/{key}",

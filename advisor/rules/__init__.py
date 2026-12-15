@@ -12,10 +12,14 @@ import statistics
 from typing import Callable
 
 from ..contracts import (
-    RULE_ORDER, SEVERITY_ORDER, Finding, Snapshot, command_is_allowed,
+    COMMAND_TEMPLATES, RULE_ORDER, SEVERITY_ORDER, SOURCES, Finding, Snapshot,
+    command_is_allowed,
 )
 from . import context, health, load, radio, settings
-from .common import counters, field_values, finding, fmt_version, fw_version, recent_neighbours
+from .common import (
+    OUTSIDE_SOURCES, clean_remote, counters, field_values, finding, fmt_version, fw_version,
+    recent_neighbours,
+)
 
 __all__ = ["run_rules", "start_here", "summary"]
 
@@ -61,6 +65,20 @@ assert tuple(_RULES) == RULE_ORDER, "every rule in RULE_ORDER needs exactly one 
 _RANK = {rule_id: i for i, rule_id in enumerate(RULE_ORDER)}
 TITLE_MAX = 80
 
+# C9: what a finding resting on outside data may carry. Only the context rules, and any
+# finding whose sources are outside data alone, are held to this here; the rules themselves
+# already keep to it, this is the backstop.
+_C9_TEMPLATES = ("set_path_hash_mode_1", "set_loop_detect", "clock_sync")
+
+
+def _c9_allowed(cmd: str) -> bool:
+    return any(COMMAND_TEMPLATES[k].fullmatch(cmd) for k in _C9_TEMPLATES)
+
+
+def _outside_only(f: Finding) -> bool:
+    sources = f.get("sources")
+    return bool(sources) and all(x in OUTSIDE_SOURCES for x in sources)  # type: ignore[union-attr]
+
 
 def _checked(rule_id: str, f: Finding) -> Finding:
     """A10: keep only commands that match a template; log (never show) the rest."""
@@ -71,6 +89,18 @@ def _checked(rule_id: str, f: Finding) -> Finding:
         else:
             logger.error("rule %s produced a command outside the templates; dropped", rule_id)
     f["commands"] = kept
+    if "sources" in f:
+        raw = f.get("sources")
+        f["sources"] = [x for x in SOURCES if isinstance(raw, list) and x in raw]  # type: ignore
+    if "remote" in f:
+        f["remote"] = clean_remote(f.get("remote"))  # type: ignore[typeddict-unknown-key]
+    if rule_id in context.RULE_IDS or _outside_only(f):
+        if f["severity"] == "problem":
+            logger.error("rule %s raised a problem from outside data; made a check", rule_id)
+            f["severity"] = "check"
+        if not all(_c9_allowed(c) for c in f["commands"]):
+            logger.error("rule %s produced a command outside C9; dropped", rule_id)
+            f["commands"] = [c for c in f["commands"] if _c9_allowed(c)]
     if len(f["title"]) > TITLE_MAX:
         f["title"] = f["title"][:TITLE_MAX - 1] + "…"
     return f

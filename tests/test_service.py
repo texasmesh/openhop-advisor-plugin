@@ -83,6 +83,14 @@ async def cmd(service, action, args=None, *, timeout=10.0):
     return service.results[cid]
 
 
+async def until(predicate, what, timeout=15.0):
+    """Poll until predicate() is true; fail (never hang) after ``timeout`` seconds."""
+    deadline = time.monotonic() + timeout
+    while not predicate():
+        assert time.monotonic() < deadline, "timed out waiting for " + what
+        await asyncio.sleep(0.005)
+
+
 async def ok(service, action, args=None):
     result = await cmd(service, action, args)
     assert result["ok"], result
@@ -435,8 +443,7 @@ def test_a1_no_reply_to_the_confirming_login_keeps_the_ledger(openhop):
 def test_a1_cancel_still_revokes(openhop):
     async def t(service, fake, rep):
         await review(service, admin=True, window_s=300)
-        while service.review.get("step") != "samples":
-            await asyncio.sleep(0.005)
+        await until(lambda: service.review.get("step") == "samples", "the review reaching samples")
         assert (await ok(service, "cancel"))["cancelled"] is True
         r = await wait_review(service)
         assert r["state"] == "cancelled"
@@ -901,9 +908,9 @@ def test_r2_prepare_without_admin_still_tracks_and_a_guest_review_clears_it(open
         assert (entry["pubkey"], entry["advisor_key"], entry["status"]) == (T, OWN, "pending")
         await ok(service, "review", {"pubkey": T, "window_s": 60, "role": "guest",
                                      "fw_level": 1})
-        while service.review.get("step") not in ("owner", "telemetry", "neighbours",
-                                                 "status", "samples", "analyse", None):
-            await asyncio.sleep(0.005)
+        await until(lambda: service.review.get("step") in (
+            "owner", "telemetry", "neighbours", "status", "samples", "analyse", None),
+            "the review reaching a step")
         r = await wait_review(service)
         assert r["state"] == "done" and ledger(openhop) == []
         assert fc.SEND_TXT not in mesh_kinds(fake)          # cleared by the start login

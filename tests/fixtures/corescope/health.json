@@ -1,0 +1,9 @@
+{"node": {"public_key": "dddd9b0a1c2e3f405162738495a6b7c8d9e0f1a2b3c4d5e6f708192a3b4c5d6e", "name": "Hilltop RPT", "role": "repeater"},
+ "observers": [
+  {"observer_id": "AB12CD34EF5600112233445566778899AABBCCDDEEFF00112233445566778899", "observer_name": "North Obs", "avgSnr": 7.25, "avgRssi": -98.5, "packetCount": 41, "can_relay": true},
+  {"observer_id": "0011aabbccdd00112233445566778899aabbccddeeff00112233445566778899", "observer_name": "South Obs", "avgSnr": -3.5, "avgRssi": -112.0, "packetCount": 12, "can_relay": null},
+  {"observer_id": "mqtt-bridge", "observer_name": "Bridge", "avgSnr": 2.0, "avgRssi": null, "packetCount": 3, "can_relay": false},
+  {"observer_id": "0011aabbccdd00112233445566778899aabbccddeeff00112233445566778899", "observer_name": "No SNR", "avgSnr": null, "avgRssi": null, "packetCount": 1, "can_relay": null}],
+ "relayObserverCount": 9,
+ "stats": {"totalTransmissions": 120, "totalObservations": 300, "totalPackets": 120, "packetsToday": 14, "avgSnr": 4.1, "avgHops": 2, "lastHeard": "2026-12-15T09:58:01.123Z"},
+ "recentPackets": []}

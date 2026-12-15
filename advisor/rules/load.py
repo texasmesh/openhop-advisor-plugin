@@ -8,7 +8,7 @@ from ..contracts import (
 )
 from .common import (
     MODE_BOOT, aloha_loss, as_bool, counters, field_values, finding, fmt_num, fmt_pct, fw_before,
-    setting, settings_read, share_evidence, wilson_lower,
+    setting, setting_lost, settings_read, share_evidence, wilson_lower,
 )
 
 DECODE_MIN_RECEPTIONS = 100
@@ -202,9 +202,7 @@ def err_flags(s: Snapshot) -> list[Finding]:
         if flags & bit:
             ev = list(evidence)
             if bit == ERR_CAD_TIMEOUT and settings_read(s):
-                it, cad = setting(s, "int.thresh"), as_bool(setting(s, "cad"))
-                ev.append(f"int.thresh: {'unknown' if it is None else int(it)}")
-                ev.append(f"cad: {'unknown' if cad is None else ('on' if cad else 'off')}")
+                ev += _busy_settings(s)[2]
             out.append(finding("err-flags", "check", title, meaning + _STICKY, evidence=ev,
                                commands=["clear stats"], basis=basis))
     if flags & ERR_DIAG1:
@@ -220,6 +218,27 @@ def err_flags(s: Snapshot) -> list[Finding]:
     return out
 
 
+CAD_SINCE = (1, 17, 0)
+
+
+def _busy_settings(s: Snapshot) -> tuple[object, object, list[str]]:
+    """int.thresh, cad (bool or None) and their evidence lines. Fix 4: before 1.17 cad isn't
+    unknown, it doesn't exist; fix 3: a lost read says so."""
+    it = None if setting_lost(s, "int.thresh") else setting(s, "int.thresh")
+    cad = None if setting_lost(s, "cad") else as_bool(setting(s, "cad"))
+    if setting_lost(s, "int.thresh"):
+        it_text = "could not read"
+    else:
+        it_text = "unknown" if it is None else str(int(it))
+    if fw_before(s, CAD_SINCE) is True:
+        cad_text = "not in this firmware (1.17+)"
+    elif setting_lost(s, "cad"):
+        cad_text = "could not read"
+    else:
+        cad_text = "unknown" if cad is None else ("on" if cad else "off")
+    return it, cad, [f"int.thresh: {it_text}", f"cad: {cad_text}"]
+
+
 def busy_wait(s: Snapshot) -> list[Finding]:
     if not settings_read(s):
         return []
@@ -227,9 +246,7 @@ def busy_wait(s: Snapshot) -> list[Finding]:
     if flags is None:
         return [finding("busy-wait", "unknown", "Busy-channel errors not checked",
                         "The status reply had no error flags.", basis="status struct")]
-    it, cad = setting(s, "int.thresh"), as_bool(setting(s, "cad"))
-    evidence = [f"int.thresh: {'unknown' if it is None else int(it)}",
-                f"cad: {'unknown' if cad is None else ('on' if cad else 'off')}"]
+    it, cad, evidence = _busy_settings(s)
     basis = "RadioLibWrappers.h:48-51 isReceiving; RadioLibWrappers.cpp:201-215"
     if not flags & ERR_CAD_TIMEOUT:
         return [finding("busy-wait", "fine", "No long waits for a busy channel",
@@ -247,6 +264,12 @@ def busy_wait(s: Snapshot) -> list[Finding]:
             " (int.thresh or cad) on top of the normal one. If that test fires on noise it"
             " keeps the repeater waiting. Try turning it off.",
             evidence=evidence, commands=commands, basis=basis)]
+    lost = [k for k in ("int.thresh", "cad") if setting_lost(s, k)]
+    if lost:
+        return [finding("busy-wait", "unknown", "Could not read " + ", ".join(lost),
+                        "The repeater waited on a busy channel, but did not answer `get "
+                        + "` / `get ".join(lost) + "`, so the extra busy test was not checked.",
+                        evidence=evidence, basis="no reply")]
     if it is None and cad is None:
         return [finding("busy-wait", "unknown", "Busy-channel settings not read",
                         "The repeater waited on a busy channel, but its int.thresh and cad"

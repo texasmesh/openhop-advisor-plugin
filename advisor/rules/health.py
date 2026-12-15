@@ -2,11 +2,15 @@
 
 from __future__ import annotations
 
+import datetime
 import re
+import time
+from typing import Optional
 
 from ..contracts import DUPS_SATURATE_SINCE, Finding, Snapshot
 from .common import (
-    clean_text, field_values, finding, fmt_num, fmt_version, fw_before, fw_version, last_field,
+    clean_text, dict_rows, field_values, finding, fmt_num, fmt_version, fw_before, fw_version,
+    last_field, num, settings_missing, source_data, source_tag,
 )
 
 BATT_NO_READING_V = 2.5      # heuristic: at or below this there is no battery on the ADC
@@ -14,6 +18,15 @@ BATT_PROBLEM_V = 3.0         # heuristic
 BATT_LOW_V = 3.4             # heuristic: Li-ion nearly empty
 BATT_HIGH_V = 4.3            # heuristic: above a full Li-ion cell
 CLOCK_SKEW_S = 300
+
+BATT_TREND_MIN_S = 3 * 86400       # CoreScope battery history needed for a trend
+BATT_NIGHT_HOURS = (0, 6)          # local 00:00-06:00: no sun, the overnight low
+BATT_TREND_MIN_NIGHTS = 3
+BATT_FALL_V_PER_DAY = 0.05         # heuristic
+CLOCK_DRIFT_S_PER_DAY = 60
+HISTORY_MAX = 400
+_T_MAX = 4_102_444_800.0           # 2100-01-01: later timestamps are not real samples
+TITLE_MAX = 80
 
 _STEP_NAMES = {
     "self_info": "Advisor's own radio settings",
@@ -38,6 +51,15 @@ def data(s: Snapshot) -> list[Finding]:
                            "This part of the review failed (no reply or an unexpected reply),"
                            " so the checks that need it could not run.",
                            evidence=[f"step: {name}"], basis="collect step failed"))
+    lost = settings_missing(s)
+    if lost:
+        title = "Couldn't read: " + ", ".join(lost)
+        if len(title) > TITLE_MAX:
+            title = f"Couldn't read {len(lost)} settings"
+        out.append(finding("data", "unknown", title,
+                           "The repeater did not answer these settings reads, so the checks"
+                           " that need them could not run.",
+                           evidence=[f"setting: {k}" for k in lost], basis="no reply"))
     if not out:
         out.append(finding("data", "fine", "Everything was read",
                            "Every part of the review came back.", basis="collect"))
@@ -45,6 +67,91 @@ def data(s: Snapshot) -> list[Finding]:
 
 
 def battery(s: Snapshot) -> list[Finding]:
+    return _with_context(_battery(s), _battery_trend(s))
+
+
+def clock(s: Snapshot) -> list[Finding]:
+    return _with_context(_clock(s), _clock_drift(s))
+
+
+def _with_context(found: list[Finding], extra: Optional[Finding]) -> list[Finding]:
+    """Add a CoreScope-based check to the repeater's own finding: it replaces a lone `fine`
+    (keeping that finding's evidence first), and sits beside anything else."""
+    if extra is None:
+        return found
+    if len(found) == 1 and found[0]["severity"] == "fine":
+        extra["evidence"] = found[0]["evidence"] + extra["evidence"]
+        extra["sources"] = ["repeater", "corescope"]  # type: ignore[typeddict-unknown-key]
+        return [extra]
+    return found + [extra]
+
+
+def _history(s: Snapshot, key: str, value: str, lo: float, hi: float) -> list[tuple]:
+    cs = source_data(s, "corescope")
+    if cs is None:
+        return []
+    pts = []
+    for r in dict_rows(cs.get(key), HISTORY_MAX):
+        t, v = num(r.get("t"), 0, _T_MAX), num(r.get(value), lo, hi)
+        if t is not None and v is not None:
+            pts.append((t, v))
+    return sorted(pts)
+
+
+def _slope(xs: list[float], ys: list[float]) -> float:
+    """Least-squares slope of ys on xs (xs not all equal)."""
+    mx, my = sum(xs) / len(xs), sum(ys) / len(ys)
+    return (sum((x - mx) * (y - my) for x, y in zip(xs, ys))
+            / sum((x - mx) ** 2 for x in xs))
+
+
+def _battery_trend(s: Snapshot) -> Optional[Finding]:
+    """CoreScope battery history: the overnight minimum falling ≥ 0.05 V a day over 3 days."""
+    pts = _history(s, "battery", "mv", 1000, 10000)
+    if len(pts) < 2 or pts[-1][0] - pts[0][0] < BATT_TREND_MIN_S:
+        return None
+    nights: dict[int, float] = {}
+    for t, mv in pts:
+        lt = time.localtime(t)
+        if BATT_NIGHT_HOURS[0] <= lt.tm_hour < BATT_NIGHT_HOURS[1]:
+            day = datetime.date(lt.tm_year, lt.tm_mon, lt.tm_mday).toordinal()
+            nights[day] = min(nights.get(day, mv), mv)
+    if len(nights) < BATT_TREND_MIN_NIGHTS:
+        return None
+    days = sorted(nights)
+    lows = [nights[d] / 1000.0 for d in days]
+    slope = _slope([float(d) for d in days], lows)
+    if slope > -BATT_FALL_V_PER_DAY + 1e-9:
+        return None
+    return finding(
+        "battery", "check", "Battery isn't keeping up overnight",
+        "The lowest voltage each night keeps falling, so the battery ends each night emptier"
+        " than the one before: the day's charge doesn't cover what the repeater uses. Check the"
+        " solar panel (dirt, shade, winter sun), the charger and the cable.",
+        evidence=[f"overnight low: {fmt_num(lows[0], 2)} V → {fmt_num(lows[-1], 2)} V over"
+                  f" {len(lows)} nights, {fmt_num(slope, 3)} V a day"
+                  f" {source_tag(s, 'corescope')}"],
+        sources=["corescope"], heuristic=True,
+        basis="rule of thumb: overnight minimum falling 0.05 V a day over 3 days")
+
+
+def _clock_drift(s: Snapshot) -> Optional[Finding]:
+    cs = source_data(s, "corescope")
+    clk = cs.get("clock") if cs else None
+    drift = num(clk.get("drift_s_per_day"), -1e7, 1e7) if isinstance(clk, dict) else None
+    if drift is None or abs(drift) <= CLOCK_DRIFT_S_PER_DAY:
+        return None
+    return finding(
+        "clock", "check", "Clock drifts",
+        f"Its clock gains or loses about {fmt_num(abs(drift), 0)} s a day by the times on"
+        " packets others hear from it. `clock sync` sets it right for now, but it will drift"
+        " off again, so sync it now and then.",
+        evidence=[f"clock drift: {fmt_num(drift, 1)} s a day {source_tag(s, 'corescope')}"],
+        commands=["clock sync"], sources=["corescope"],
+        basis="MyMesh.cpp:436 neighbour ages use the repeater clock")
+
+
+def _battery(s: Snapshot) -> list[Finding]:
     volts = (s.get("telemetry") or {}).get("voltage")
     source = "telemetry"
     if not volts:
@@ -80,7 +187,7 @@ def battery(s: Snapshot) -> list[Finding]:
                     evidence=evidence, heuristic=True, basis=basis)]
 
 
-def clock(s: Snapshot) -> list[Finding]:
+def _clock(s: Snapshot) -> list[Finding]:
     skew = s.get("server_time_skew_s")
     if skew is None:
         return [finding("clock", "unknown", "Clock not compared",

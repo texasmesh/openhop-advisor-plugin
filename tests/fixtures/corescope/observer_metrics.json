@@ -1,0 +1,5 @@
+{"observer_id": "DDDD9B0A1C2E3F405162738495A6B7C8D9E0F1A2B3C4D5E6F708192A3B4C5D6E", "observer_name": "Hilltop RPT", "reboots": [],
+ "metrics": [
+  {"timestamp": "2026-12-15T09:00:00Z", "noise_floor": -112.5, "battery_mv": 4100, "tx_airtime_pct": 1.0, "rx_airtime_pct": 3.0, "recv_error_rate": 0.1},
+  {"timestamp": "2026-12-15T07:00:00Z", "noise_floor": -110.0, "battery_mv": null, "tx_airtime_pct": null, "rx_airtime_pct": null, "recv_error_rate": null},
+  {"timestamp": "2026-12-15T08:00:00Z", "noise_floor": null, "battery_mv": null, "tx_airtime_pct": null, "rx_airtime_pct": null, "recv_error_rate": null}]}

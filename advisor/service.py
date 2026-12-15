@@ -230,6 +230,10 @@ class Service:
         """Wait until every command, review and retry task has finished (tests)."""
         while self._tasks:
             await asyncio.gather(*list(self._tasks), return_exceptions=True)
+            # gather() over tasks that are all already done returns without yielding, and
+            # a finished task leaves _tasks only in its done-callback, which runs on the
+            # next loop iteration. Yield, or this loop spins forever at 100% CPU.
+            await asyncio.sleep(0)
 
     async def _config_loop(self) -> None:
         while not self._stop.is_set():
