@@ -1,5 +1,7 @@
 # openhop-advisor-plugin
 
+<p align="center"><img src="docs/logo.png" alt="Advisor logo" width="360"></p>
+
 **Advisor** is a plugin for the [openHop](https://openhop.dev) Repeater that reviews a MeshCore repeater you operate. It reads the repeater's status, neighbours and settings over the mesh, and tells you what looks wrong, why, and which commands to run to fix it. It never changes the repeater's configuration. It shows you the commands, and you run them.
 
 It needs openHop Repeater 1.1.4 or newer, and a MeshCore repeater to review.
