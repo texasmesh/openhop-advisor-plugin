@@ -16,7 +16,7 @@ Advisor reviews remote repeaters only. It never reviews the repeater it runs on.
 2. Choose **Connect**. Advisor asks openHop to create its own companion, named `Advisor`, bound to `127.0.0.1` on a free port. It never advertises on the mesh.
 3. If the page says a restart is required, restart openHop and reload the page.
 
-**Rotate key** gives the companion a new identity, and **Remove** deletes it. Both warn you first if Advisor still has admin access to a repeater (see [the banner](#the-admin-access-banner)), because the old key is the one the repeater trusts.
+**Rotate key** gives the companion a new identity, and **Remove the companion** deletes it. Both warn you first if Advisor still has admin access to a repeater (see [the banner](#the-admin-access-banner)), because the old key is the one the repeater trusts.
 
 ## Run a review
 
@@ -37,8 +37,8 @@ The report starts with a **Start here** line: the first problem, else the first 
 | Severity | Meaning |
 |---|---|
 | **Problem** | Something is very likely wrong, such as forwarding turned off. |
-| **Check** | Worth a look. It may be fine for your site. |
-| **Unknown** | Advisor couldn't tell: the data was missing, the firmware is too old, or the review was guest and the rule needs settings. |
+| **Worth checking** | Worth a look. It may be fine for your site. |
+| **Not enough data** | Advisor couldn't tell: the data was missing, the firmware is too old, or the review was guest and the rule needs settings. |
 | **Fine** | Checked, and nothing to do. |
 
 Each finding gives a plain explanation, the evidence (the numbers behind it), and where the rule comes from: a firmware source file, or a **rule of thumb**. Rule-of-thumb findings use a threshold that is judgement, not a firmware fact. Treat them as hints.
@@ -51,26 +51,26 @@ Advisor gives advice only. Some settings affect legal operation: you are respons
 
 MeshCore remembers an admin login by saving the logging-in key as a permanent admin. After an admin review Advisor runs `setperm <its own key> 0` on the repeater to delete that entry. It does not trust the repeater's "OK". It logs in again with a blank password to confirm, and keeps a ledger until it has.
 
-If the page shows **Advisor still has admin on <repeater>**, the removal isn't confirmed yet. Advisor retries when the service starts and before each review. To remove access by hand, run this on the repeater's CLI, with the key the banner shows:
+If the page shows **Advisor may still have admin access on: <repeater>**, the removal isn't confirmed yet. Advisor retries when the service starts and before each review. To remove access by hand, run this on the repeater's CLI, with the key the banner shows:
 
 ```
 setperm <advisor key> 0
 ```
 
-Then choose to retry on the page, or just run another review. The banner clears when a blank-password login is refused or comes back non-admin.
+Then press **Retry now**, or just run another review. The banner clears when a blank-password login is refused or comes back non-admin. If the repeater can't be reached any more (it was retired, or moved off the mesh), and you have removed the access yourself, press **I removed it myself** to stop tracking it.
 
 ## History and forgetting
 
 Each finished review is kept in Advisor's data folder: its snapshot and findings, at most 20 per repeater and 500 in all, oldest dropped first. Open a repeater's history to compare reviews. The file is readable only by the user openHop runs as.
 
-- **Forget** on a repeater deletes that repeater's history.
+- **Forget this repeater** deletes that repeater's history.
 - **Forget all** deletes everything.
 
 The password is never kept. The repeater's location, if it reports one, is dropped before anything is stored.
 
 ## Troubleshooting
 
-**My repeater isn't in the list.** openHop has to have heard its advert in the last 7 days. Paste its 64-character public key into the **paste public key** field instead. Advisor then needs a route to it, so a repeater that is out of range will time out.
+**My repeater isn't in the list.** openHop has to have heard its advert in the last 7 days. Paste its 64-character public key into the **Or paste its public key** field instead. Advisor then needs a route to it, so a repeater that is out of range will time out.
 
 **Login failed.** Check the password and that you chose the right review kind: an admin review needs the admin password. A wrong password and an unreachable repeater look the same from here. Check the key too: Advisor logs in only to the exact key you picked.
 
@@ -84,4 +84,4 @@ The password is never kept. The repeater's location, if it reports one, is dropp
 
 **Some steps say they are missing.** A step that gets no reply is skipped and listed as missing, and the review continues. After 3 timeouts in a row Advisor gives up on that phase. A weak or busy link causes this. Try again later.
 
-**The page says Advisor still has admin.** See [the banner](#the-admin-access-banner).
+**The page says Advisor may still have admin access.** See [the banner](#the-admin-access-banner).

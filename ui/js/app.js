@@ -55,6 +55,19 @@ async function retryRevoke() {
   await refreshRuntime();
   render();
 }
+async function dismissLedger(e, name) {
+  if (!(await confirmDialog({ title: 'Stop tracking ' + name + '?', confirm: 'I removed it myself', danger: true,
+    body: ['Only do this after running the setperm command on ' + name + ' from your own admin login. Advisor stops retrying and won’t warn you about this repeater again.',
+      'If Advisor’s access is still there, anyone who gets Advisor’s key can log in to ' + name + ' as admin without a password.'] }))) return;
+  try {
+    await runCmd('ledger_dismiss', { pubkey: e.pubkey }, 30000);
+    toast('Stopped tracking ' + name + '.');
+  } catch (err) {
+    if (!err.auth) toast('Couldn’t update the list: ' + err.message, true);
+  }
+  await refreshRuntime();
+  render();
+}
 function drawLedger() {
   const list = ledgerPending(), key = advisorKey();
   paint(els.ledger, [list, key], () => {
@@ -70,7 +83,8 @@ function drawLedger() {
           h('p', { class: 'ledger-name' }, h('strong', { text: names[i] }), ' ', key8(e.pubkey),
             toEpoch(e.since) ? h('span', { class: 'hint inline', text: ' since ' + when(e.since) }) : null),
           str(e.last_error, 200) ? h('p', { class: 'hint', text: 'Last attempt: ' + str(e.last_error, 200) }) : null,
-          cmd ? copyRow(cmd, 'setperm command for ' + names[i]) : h('p', { class: 'hint', text: 'Advisor’s key isn’t known right now, so the command can’t be shown. Check the Companion tab.' }))))),
+          cmd ? copyRow(cmd, 'setperm command for ' + names[i]) : h('p', { class: 'hint', text: 'Advisor’s key isn’t known right now, so the command can’t be shown. Check the Companion tab.' }),
+          actionButton('I removed it myself', 'Updating…', () => dismissLedger(e, names[i])))))),
       h('div', { class: 'actions' }, actionButton('Retry now', 'Retrying…', retryRevoke, 'primary')));
   });
 }

@@ -17,7 +17,7 @@ Advisor talks to no outside services. It uses openHop's local API on this repeat
 | openHop on this repeater (the page's requests to its API, with your openHop sign-in; stays on this machine) | Create, list and remove Advisor's companion; the list of heard repeaters; the repeater's password, in one login request, which Advisor never sees or stores | When you use Connect, Remove, Rotate key, the repeater list or the login |
 | Advisor's own companion in openHop (TCP on 127.0.0.1, a port from 5001 to 5099; stays on this machine) | Companion frames: the requests below | During a review, and when retrying an access removal |
 | The repeater you chose, over the mesh (radio) | Short encrypted requests: login, status, telemetry, neighbours, owner info and, in an admin review, read-only settings commands. After an admin review, `setperm <Advisor's own key> 0`, which removes Advisor's access. Up to 45 requests per review | Only while you run a review, and when retrying an access removal |
-| openHop's plugin manager on this repeater (local socket `plugin-manager.sock`; stays on this machine) | A status request for Advisor itself | Every `status_every_s` (default 30 seconds) |
+| openHop's plugin manager on this repeater (local socket `plugin-manager.sock`; stays on this machine) | A status request for Advisor itself | Every 30 seconds |
 
 Nothing else; no telemetry. The page loads nothing from other sites. Any radio transmission is visible to anyone listening on your mesh frequency, as all mesh traffic is, though the contents are encrypted.
 

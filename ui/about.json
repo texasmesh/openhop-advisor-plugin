@@ -4,11 +4,11 @@
   "id": "advisor",
   "version": "0.1.0",
   "repository": "zfouts/openhop-advisor-plugin",
-  "summary": "Advisor is the example plugin of openhop-plugin-starter, a template for openHop Repeater plugins. Its page has a Ping the service button and a greeting setting; the service reads its config, answers the ping and reports its status. It talks to nothing outside this repeater.",
-  "copyright": "Copyright (c) 2026 openhop-plugin-starter contributors",
+  "summary": "Advisor reviews a MeshCore repeater you operate, over the mesh, and tells you what to change: noise floor, channel load, neighbours, delays, flood limits, duty cycle and more, with the commands to run. It uses its own openHop companion (bound to 127.0.0.1, never advertises). Reviews are guest by default; an admin review for settings is opt-in, and afterwards Advisor removes its own access. It never changes configuration, never sees your password, and contacts nothing outside openHop and the mesh.",
+  "copyright": "Copyright (c) 2026 openhop-advisor-plugin contributors",
   "license": {
     "spdx": "MIT",
-    "text": "MIT License\n\nCopyright (c) 2026 openhop-plugin-starter contributors\n\nPermission is hereby granted, free of charge, to any person obtaining a copy\nof this software and associated documentation files (the \"Software\"), to deal\nin the Software without restriction, including without limitation the rights\nto use, copy, modify, merge, publish, distribute, sublicense, and/or sell\ncopies of the Software, and to permit persons to whom the Software is\nfurnished to do so, subject to the following conditions:\n\nThe above copyright notice and this permission notice shall be included in all\ncopies or substantial portions of the Software.\n\nTHE SOFTWARE IS PROVIDED \"AS IS\", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR\nIMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,\nFITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE\nAUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER\nLIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,\nOUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE\nSOFTWARE.\n"
+    "text": "MIT License\n\nCopyright (c) 2026 openhop-advisor-plugin contributors\n\nPermission is hereby granted, free of charge, to any person obtaining a copy\nof this software and associated documentation files (the \"Software\"), to deal\nin the Software without restriction, including without limitation the rights\nto use, copy, modify, merge, publish, distribute, sublicense, and/or sell\ncopies of the Software, and to permit persons to whom the Software is\nfurnished to do so, subject to the following conditions:\n\nThe above copyright notice and this permission notice shall be included in all\ncopies or substantial portions of the Software.\n\nTHE SOFTWARE IS PROVIDED \"AS IS\", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR\nIMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,\nFITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE\nAUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER\nLIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,\nOUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE\nSOFTWARE.\n"
   },
   "links": [
     {
@@ -31,9 +31,24 @@
   "services": [],
   "egress": [
     {
+      "to": "openHop on this repeater (the page's requests to its API, with your openHop sign-in; stays on this machine)",
+      "what": "Create, list and remove Advisor's companion; the list of heard repeaters; the repeater's password in one login request, which Advisor never sees or stores",
+      "when": "When you use Connect, Remove, Rotate key, the repeater list or the login"
+    },
+    {
+      "to": "Advisor's own companion in openHop (TCP on 127.0.0.1, port 5001-5099; stays on this machine)",
+      "what": "Companion frames carrying the mesh requests below",
+      "when": "During a review, and when retrying an access removal"
+    },
+    {
+      "to": "The repeater you chose, over the mesh (radio)",
+      "what": "Short encrypted requests: login, status, telemetry, neighbours, owner info and, in an admin review, read-only settings commands. After an admin review, setperm <Advisor's own key> 0, which removes Advisor's own access (the only write). Up to 45 requests per review; one review at a time, 6 per hour, one per repeater per 10 minutes",
+      "when": "Only while you run a review, and when retrying an access removal"
+    },
+    {
       "to": "openHop's plugin manager on this repeater (local socket plugin-manager.sock)",
       "what": "A status request for Advisor itself. Stays on this machine.",
-      "when": "Every status_every_s (default 30 seconds)"
+      "when": "Every 30 seconds"
     },
     {
       "to": "Anywhere else",
@@ -43,20 +58,20 @@
   ],
   "software": [
     {
+      "name": "Advisor icon",
+      "version": "",
+      "license": "MIT",
+      "url": "https://github.com/zfouts/openhop-advisor-plugin/blob/main/ui/icon.png",
+      "kind": "artwork",
+      "notes": "ui/icon.png. The starter template's placeholder icon (a plug); part of this project, under its license."
+    },
+    {
       "name": "Michroma",
       "version": "",
       "license": "OFL-1.1",
       "url": "https://github.com/googlefonts/Michroma-font",
       "kind": "font",
       "notes": "Page and panel titles (ui/fonts/Michroma-Regular.ttf). Copyright 2011 The Michroma Project Authors."
-    },
-    {
-      "name": "Advisor icon",
-      "version": "",
-      "license": "MIT",
-      "url": "https://github.com/zfouts/openhop-advisor-plugin/blob/main/ui/icon.png",
-      "kind": "artwork",
-      "notes": "ui/icon.png. The template's placeholder icon (a plug); part of this project, under its license. Replace it with your own."
     }
   ],
   "license_texts": [
@@ -67,11 +82,23 @@
   ],
   "acknowledgements": [
     {
+      "text": "MeshCore firmware (MIT), whose source Advisor's rules are based on (checked at repeater-v1.19.0), and whose protocols Advisor speaks.",
+      "url": "https://github.com/meshcore-dev/MeshCore"
+    },
+    {
       "text": "openHop Repeater (openhop-dev). Advisor is one of its plugins.",
       "url": "https://github.com/openhop-dev"
+    },
+    {
+      "text": "openhop-plugin-starter, the template this plugin was made from.",
+      "url": "https://github.com/zfouts/openhop-plugin-starter"
+    },
+    {
+      "text": "Inspiration: the Repeater Tuning Advisor at meshcore.nexus/tuner. No code or data from it is used (it publishes no licence); its ideas were checked against the firmware source and several were corrected.",
+      "url": "https://meshcore.nexus/tuner"
     }
   ],
-  "disclaimer": "Advisor is open-source software under the MIT license, provided as is, with no warranty, and we aren't responsible for what happens when you run it. We test it and run it ourselves, but we're human: mistakes happen, and any software can have bugs or security holes nobody has found yet. openHop plugins aren't sandboxed. They run with your repeater's full permissions, so do your own checks before you install anything. If you install plugins from a catalogue, whoever controls it decides what your repeater installs, so only use one run by someone you trust. We're not affiliated with or endorsed by the openHop project.",
+  "disclaimer": "Advisor is open-source software under the MIT license, provided as is, with no warranty, and we aren't responsible for what happens when you run it. We test it and run it ourselves, but we're human: mistakes happen, and any software can have bugs or security holes nobody has found yet. Advisor gives advice only and never changes a repeater's configuration; you are responsible for operating your radio legally, including any duty-cycle limits on your band. openHop plugins aren't sandboxed. They run with your repeater's full permissions, so do your own checks before you install anything. If you install plugins from a catalogue, whoever controls it decides what your repeater installs, so only use one run by someone you trust. We're not affiliated with or endorsed by the openHop project or MeshCore.",
   "sbom": {
     "format": "CycloneDX 1.5",
     "components": 2,

@@ -1,16 +1,34 @@
-"""Names and limits. See docs/CONTRACT.md."""
+"""Names, limits and timings of the service. See docs/CONTRACT.md. Mesh and protocol limits
+(the A12 budget, per-hour and per-target limits, PREPARE_VALID_S) live in contracts.py."""
 
 import re
 
 PLUGIN_ID = "advisor"          # must equal openhop-plugin.json "id"
 DISPLAY_NAME = "Advisor"
 
-DEFAULT_GREETING = "Hello from Advisor"
-GREETING_MAX = 80
-STATUS_EVERY_S_DEFAULT, STATUS_EVERY_S_RANGE = 30, (10, 3600)
-
 CONFIG_POLL_S = 2.0
 RUNTIME_HEARTBEAT_S = 5.0
+MANAGER_EVERY_S = 30.0
 CMD_MAX_AGE_S, CMD_MAX_FUTURE_S = 600.0, 120.0
 MAILBOX_RESULTS_KEPT, MAILBOX_PROCESSED_KEPT = 50, 200
 CMD_ID_RE = re.compile(r"^c-([0-9]{13})-[a-z0-9]{1,16}$")
+
+# Files in the data directory.
+DB_FILE, LEDGER_FILE, STATE_FILE = "advisor.db", "revoke.json", "state.json"
+
+# The companion (A4, A12).
+REPLY_TIMEOUT_S = 15.0          # one mesh reply (status, CLI, binary)
+REVOKE_RESERVE = 2              # of the review budget, kept back for setperm + confirming login
+REVOKE_BUDGET = 3               # a fresh session for a revocation (login, setperm, login)
+PREPARE_LOCK_WAIT_S = 60.0      # prepare waits this long for a ledger retry to finish
+
+# The revocation ledger (A2).
+LEDGER_START_DELAY_S = 10.0     # first retry after the service starts
+REVOKE_RETRY_MIN_S = 60.0       # `_cmd revoke_retry` starts at most one retry this often
+PRE_REVIEW_RETRY_MAX_S = 120.0  # a review waits at most this long for the ledger retry
+
+# History and reports (A14).
+HISTORY_MAX = 20
+REPORT_MAX_BYTES = 256 * 1024
+REVIEW_ERROR_MAX = 200
+SHUTDOWN_GRACE_S = 0.5          # run() waits this long for tasks after stop()

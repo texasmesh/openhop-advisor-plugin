@@ -191,3 +191,117 @@ class FakeCompanion:
         finally:
             self.closed.set()
             writer.close()
+
+
+# --------------------------------------------------------------------------------------
+# A scripted remote repeater behind the fake companion (for collect and service tests)
+# --------------------------------------------------------------------------------------
+
+def status_raw(**fields):
+    """A 56-byte RepeaterStats struct from field values (STATUS_FIELDS names)."""
+    from advisor.contracts import STATUS_FIELDS
+    raw = bytearray(56)
+    for offset, fmt, name, _ in STATUS_FIELDS:
+        struct.pack_into(fmt, raw, offset, fields.get(name, 0))
+    return bytes(raw)
+
+
+SETTINGS_REPLIES = {
+    "ver": "v1.19.0-abc (Build: 1-Dec-2026)", "get radio": "> 910.525,62.5,7,5",
+    "get tx": "> 22", "get repeat": "> on", "get txdelay": "> 0.5",
+    "get direct.txdelay": "> 0.3", "get rxdelay": "> 0", "get af": "> 1.0",
+    "get advert.interval": "> 0", "get flood.max": "> 64", "get flood.advert.interval": "> 47",
+    "get int.thresh": "> 0", "get agc.reset.interval": "> 0", "get multi.acks": "> 0",
+    "get loop.detect": "> minimal", "get path.hash.mode": "> 0", "get radio.rxgain": "> on",
+    "get flood.max.unscoped": "> 64", "get flood.max.advert": "> 8", "get cad": "> off",
+}
+
+
+class Repeater:
+    """Answers the fake's mesh requests the way a MeshCore repeater would.
+
+    ``admin``: Advisor's key is in the ACL as admin (a blank login comes back admin);
+    ``setperm`` (when ``setperm_works``) removes it, after which a blank login is refused
+    unless ``guest_ok``. ``silent`` holds command codes (or "cli:<text>") left unanswered;
+    ``close_after`` drops the connection on that mesh request (1-based, like a hijack).
+    """
+
+    def __init__(self, fake, *, key=TARGET, admin=False, guest_ok=True, setperm_works=True,
+                 firmware="v1.19.0-abc", neighbours=5, settings=None, close_after=None):
+        self.fake = fake
+        self.key = key
+        self.admin = admin
+        self.guest_ok = guest_ok
+        self.setperm_works = setperm_works
+        self.firmware = firmware
+        self.neighbours = [(bytes([0x11 * (i % 15 + 1)]) + bytes([i]) * 5, 60 * (i + 1),
+                            max(-128, (8 - i) * 4)) for i in range(neighbours)]
+        self.settings = dict(SETTINGS_REPLIES if settings is None else settings)
+        self.silent = set()
+        self.close_after = close_after
+        self.mesh_seen = 0
+        self.status_calls = 0
+        self.cli_seen = []
+        for code in MESH:
+            fake.script[code] = self._answer
+
+    def _later(self, push):
+        return Later(0.01, push)
+
+    def _answer(self, p):
+        code = p[0]
+        self.mesh_seen += 1
+        if self.close_after is not None and self.mesh_seen >= self.close_after:
+            return [CLOSE]
+        tag = self.fake.take_tag()
+        out = [sent(tag, self.fake.timeout_ms)]
+        if code == SEND_TXT:
+            text = p[13:].decode("ascii")
+            self.cli_seen.append(text)
+            if code in self.silent or ("cli:" + text) in self.silent:
+                return out
+            if text.startswith("setperm "):
+                if self.setperm_works:
+                    self.admin = False
+                reply = "OK"
+            else:
+                reply = self.settings.get(text)
+            if reply is not None:
+                self.fake.inbox.append(msg_v3(reply, pk=self.key))
+                out.append(MSG_WAITING)
+            return out
+        if code in self.silent:
+            return out
+        if code == LOGIN:
+            if self.admin:
+                push = login_ok(pk=self.key, admin_code=1, acl=3)
+            elif self.guest_ok:
+                push = login_ok(pk=self.key, admin_code=0, acl=0)
+            else:
+                push = login_fail(pk=self.key)
+        elif code == STATUS:
+            self.status_calls += 1
+            n = self.status_calls
+            push = status_push(status_raw(
+                batt_mv=4000, noise_floor=-110, recv=1000 + 100 * n, sent=500 + 20 * n,
+                tx_air_s=100 + n, uptime_s=86_400 + 60 * n, rx_air_s=500 + 5 * n,
+                recv_flood=800 + 80 * n, flood_dups=200 + 20 * n, recv_errors=10 + n),
+                pk=self.key)
+        elif code == TELEMETRY:
+            push = telemetry_push(bytes([1, 116]) + (400).to_bytes(2, "big")
+                                  + bytes([1, 103]) + (215).to_bytes(2, "big", signed=True),
+                                  pk=self.key)
+        elif code == BINARY:
+            req = p[33:]
+            if req[0] == 7:
+                data = ("%s\nHilltop\nops@example" % self.firmware).encode()
+            else:
+                count, offset = req[2], struct.unpack_from("<H", req, 3)[0]
+                rows = self.neighbours[offset:offset + count]
+                data = struct.pack("<HH", len(self.neighbours), len(rows)) + b"".join(
+                    prefix + struct.pack("<Ib", ago, snr) for prefix, ago, snr in rows)
+            push = binary_push(tag, data)
+        else:
+            return out
+        out.append(self._later(push))
+        return out

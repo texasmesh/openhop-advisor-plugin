@@ -60,7 +60,7 @@ Each review uses the mesh, so Advisor limits itself.
 
 ## Data it keeps
 
-Review history (the snapshot and findings of each review) is stored in the plugin's data folder, mode `0600`: at most 20 per repeater and 500 in all, oldest dropped first. **Forget** buttons delete one repeater's history, or all of it. The password is never stored.
+Review history (the snapshot and findings of each review) is stored in the plugin's data folder, mode `0600`: at most 20 per repeater and 500 in all, oldest dropped first. **Forget this repeater** and **Forget all** delete one repeater's history, or all of it. The password is never stored.
 
 ## Development
 

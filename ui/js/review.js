@@ -23,7 +23,7 @@ const rvEls = {};
 const LIST_MAX = 60;
 const LOGIN_FAILED = "Login failed (wrong password, or the repeater didn't answer).";
 const STEP_LABEL = {
-  queued: 'Waiting to start', connect: 'Connecting to the companion', contact: 'Adding the repeater as a contact',
+  queued: 'Waiting to start', login: 'Logging in to the repeater', connect: 'Connecting to the companion', contact: 'Adding the repeater as a contact',
   revoke: 'Removing Advisor’s access from an earlier review', owner: 'Reading owner info', telemetry: 'Reading telemetry',
   neighbours: 'Reading neighbours', status: 'Reading status', settings: 'Reading settings', ver: 'Reading the firmware version',
   sampling: 'Watching the counters', samples: 'Watching the counters', setperm: 'Removing Advisor’s admin access',
@@ -381,7 +381,7 @@ function drawStatus() {
     paint(rvEls.status, ['failed', r.review_id, str(r.error, 300)], () => note('bad', 'The review of ' + name + ' didn’t finish',
       (str(r.error, 300) || 'No reason was given.') + ' If Advisor had admin access, it removes it; the banner at the top stays until that is confirmed.'));
   } else if (state === 'cancelled') {
-    paint(rvEls.status, ['cancelled', r.review_id], () => note('', 'Review of ' + name + ' cancelled', 'Nothing was saved. Start again below when you’re ready.'));
+    paint(rvEls.status, ['cancelled', r.review_id], () => note('', 'Review of ' + name + ' cancelled', 'Anything already read was saved to History. Start again below when you’re ready.'));
   } else {
     paint(rvEls.status, ['idle'], () => null);
   }

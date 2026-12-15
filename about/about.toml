@@ -43,7 +43,7 @@ when = "Only while you run a review, and when retrying an access removal"
 [[egress]]
 to = "openHop's plugin manager on this repeater (local socket plugin-manager.sock)"
 what = "A status request for Advisor itself. Stays on this machine."
-when = "Every status_every_s (default 30 seconds)"
+when = "Every 30 seconds"
 
 [[egress]]
 to = "Anywhere else"
