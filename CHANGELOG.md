@@ -1,8 +1,8 @@
 # Changelog
 
-## Unreleased: 1.0.0
+## 0.0.1-beta
 
-First release of Advisor.
+First beta of Advisor. Tested live against one MeshCore v1.16.0 repeater.
 
 - Reviews a remote MeshCore repeater over the mesh through Advisor's own openHop companion (created with one click, bound to 127.0.0.1, never advertises).
 - Guest reviews by default (status, neighbours, telemetry, owner info); admin review is opt-in and adds the repeater's settings.
@@ -13,12 +13,11 @@ First release of Advisor.
 - Review history (at most 20 per repeater, 500 in all) with Forget buttons. Location telemetry is discarded.
 - Contacts nothing outside openHop and the mesh. Python standard library only. About tab, `docs/ATTRIBUTION.md` and a CycloneDX SBOM with each release.
 
-## 0.1.0
+Known issues (fixes planned for the next beta):
 
-Starting point, from openhop-plugin-starter.
-
-- A working example plugin: a Python service (config, `_cmd` command mailbox, `runtime.json`, plugin-manager client, prompt shutdown on SIGTERM) and a web page that follows openHop's theme, with a strict content security policy.
-- Tests, including `tests/openhop_fake.py`, a stand-in for openHop's plugin manager socket.
-- `scripts/rename.py` to turn the template into your plugin; `set_version.py`, `catalogue_entry.py` and `check_wheel_ui.py` for releases.
-- A GitHub Actions workflow that lints, tests and builds the wheel, publishes a rolling `edge` pre-release from `main`, and on a `vX.Y.Z` tag publishes the wheel, its `.sha256` and `catalogue-entry.json`.
-- Docs: README, `docs/GUIDE.md` (openHop plugin facts), `docs/CATALOGUE.md`, `docs/CONTRACT.md`.
+- When the owner-info request is lost on air, the firmware version shows as unknown even though `ver` read it, and the first status sample loses its version-gated fields. Owner info is not retried.
+- A setting whose CLI reply is lost (for example `loop.detect` or `multi.acks`) is not always reported as "not enough data", and "Everything was read" can still appear.
+- `cad` shows as unknown on firmware before 1.17, where the setting doesn't exist.
+- The noise floor can produce two findings with the same evidence, and its text doesn't mention that weak or garbled mesh traffic also raises the reading.
+- Self-removal is confirmed only by a later blank-password login; the repeater's own reply to `setperm` is not yet used as proof, and a `setperm` that gets no reply is not resent in the same session (the ledger retries it later).
+- Right after a repeater reboots, the empty neighbour table is reported as "worth checking" instead of "not enough data".
