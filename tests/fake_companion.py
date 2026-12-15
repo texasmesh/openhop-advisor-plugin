@@ -243,7 +243,8 @@ class Repeater:
 
     def __init__(self, fake, *, key=TARGET, admin=False, guest_ok=True, setperm_works=True,
                  firmware="v1.19.0-abc", neighbours=5, settings=None, close_after=None,
-                 spurious_login_fail=False, late_status_s=None, login_delay_s=0.01):
+                 spurious_login_fail=False, late_status_s=None, login_delay_s=0.01,
+                 reply_ts=0):
         self.fake = fake
         self.key = key
         self.admin = admin
@@ -258,6 +259,7 @@ class Repeater:
         self.spurious_login_fail = spurious_login_fail
         self.late_status_s = late_status_s
         self.login_delay_s = login_delay_s
+        self.reply_ts = reply_ts            # timestamp stamped on scripted CLI replies
         self.mesh_seen = 0
         self.status_calls = 0
         self.cli_seen = []
@@ -288,7 +290,7 @@ class Repeater:
             else:
                 reply = self.settings.get(text)
             if reply is not None:
-                self.fake.inbox.append(msg_v3(reply, pk=self.key))
+                self.fake.inbox.append(msg_v3(reply, pk=self.key, ts=self.reply_ts))
                 out.append(MSG_WAITING)
             return out
         if code in self.silent:

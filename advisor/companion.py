@@ -172,6 +172,8 @@ class AdvisorCompanion:
         # target, and per target (64-hex key). See "Unanswered requests" above.
         self.last_unanswered_at: Optional[float] = None
         self.unanswered_at: dict[str, float] = {}
+        # pubkey hex -> the server_time of the latest successful blank login (this session).
+        self.last_login_server_time: dict[str, int] = {}
 
         self._reader: Optional[asyncio.StreamReader] = None
         self._writer: Optional[asyncio.StreamWriter] = None
@@ -597,6 +599,7 @@ class AdvisorCompanion:
         self._answered()
         # [0x85][admin_code][pk6][server_time u32 @8][acl @12][fw_level @13]
         (server_time,) = struct.unpack_from("<I", push, 8)
+        self.last_login_server_time[pubkey_hex] = server_time
         acl_role = push[12] & 3
         admin = push[1] == 1 or acl_role == 3
         return {
@@ -667,7 +670,14 @@ class AdvisorCompanion:
         return out
 
     async def cli(self, pubkey_hex: str, command: str) -> Optional[str]:
-        """Send one allowlisted CLI command (A8) and return the target's reply (A11).
+        """``cli_reply`` without the timestamp: the reply text, or None on no answer."""
+        reply = await self.cli_reply(pubkey_hex, command)
+        return None if reply is None else reply[0]
+
+    async def cli_reply(self, pubkey_hex: str, command: str) -> Optional[tuple[str, int]]:
+        """Send one allowlisted CLI command (A8); return ``(text, ts)`` of the reply (A11).
+
+        ``ts`` is the u32 timestamp the target stamped on its reply.
 
         One CLI request is outstanding at a time. Messages already queued before the send
         are discarded; after it, only a V3 contact message of type CLI_DATA from the
@@ -699,7 +709,8 @@ class AdvisorCompanion:
                                 and frame[4:10] == pk6 and frame[11] == TXT_TYPE_CLI_DATA):
                             self._answered()
                             text = frame[16:16 + CLI_REPLY_MAX]
-                            return text.decode("utf-8", errors="replace").rstrip("\x00")
+                            (ts,) = struct.unpack_from("<I", frame, 12)
+                            return text.decode("utf-8", errors="replace").rstrip("\x00"), ts
                         logger.debug("discarded message code=%d len=%d", frame[0], len(frame))
                     remaining = deadline - time.monotonic()
                     if remaining <= 0:
