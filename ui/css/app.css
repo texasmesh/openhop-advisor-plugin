@@ -391,3 +391,13 @@ progress::-moz-progress-bar { background: var(--signal); border-radius: 999px; }
   progress::-webkit-progress-value { transition: none; }
   button:active:not(:disabled), a.btn:active { transform: none; }
 }
+
+/* Sortable tables (js/sortable.js). Headers are buttons; .sort-bar is the phone menu. */
+th .sort-btn { all: unset; font: inherit; color: inherit; cursor: pointer; display: inline-flex; align-items: center; gap: 4px; max-width: 100%; }
+th .sort-btn:hover { text-decoration: underline; }
+th .sort-btn:focus-visible { outline: 2px solid currentColor; outline-offset: 2px; border-radius: 3px; }
+th .sort-arrow { font-size: 0.7em; min-width: 1em; }
+th.num .sort-btn { flex-direction: row-reverse; }
+.sort-bar { display: none; align-items: center; gap: 8px; margin: 0 0 8px; }
+.sort-bar label { font-size: 13px; }
+@media (max-width: 600px) { .sort-bar { display: flex; } }

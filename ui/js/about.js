@@ -44,10 +44,16 @@ function aboutSections(d, opts) {
     return h('section', { class: 'panel about-sec', 'aria-labelledby': id },
       h('h2', { class: 'display panel-title', id, text: title }), lead && h('p', { class: 'about-lead', text: lead }), kids);
   };
-  /* A table that becomes a stack of cards on a phone: every cell carries its column name. */
-  const table = (cols, rows) => h('div', { class: 'about-tablewrap' }, h('table', { class: 'about-table' },
-    h('thead', {}, h('tr', {}, cols.map((c) => h('th', { scope: 'col', text: c })))),
-    h('tbody', {}, rows.map((r) => h('tr', {}, r.map((cell, i) => h('td', { 'data-label': cols[i] }, cell)))))));
+  /* A table that becomes a stack of cards on a phone: every cell carries its column name.
+     Sortable when the page loads js/sortable.js (makeSortable); plain otherwise. */
+  const table = (cols, rows) => {
+    const t = h('table', { class: 'about-table' },
+      h('thead', {}, h('tr', {}, cols.map((c) => h('th', { scope: 'col', text: c })))),
+      h('tbody', {}, rows.map((r) => h('tr', {}, r.map((cell, i) => h('td', { 'data-label': cols[i] }, cell))))));
+    const wrap = h('div', { class: 'about-tablewrap' }, t);
+    if (typeof makeSortable === 'function') makeSortable(t, 'about:' + cols.join('|'));
+    return wrap;
+  };
 
   const out = [];
   const lic = d.license && typeof d.license === 'object' ? d.license : {};
