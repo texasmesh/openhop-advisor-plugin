@@ -1,0 +1,276 @@
+name: Build Wheel
+
+# Every run tests and builds the wheel. Publishing:
+#   push to main  -> rolling "edge" pre-release, recreated on the built commit
+#   push v* tag   -> versioned release (version must match the tag)
+#   manual run    -> attach to an existing tag, if one is given
+# Pull requests only build and test.
+#
+# Only the publish job can write to the repository; build (which runs the
+# tests and the project's own scripts) gets a read-only token.
+
+on:
+  push:
+    branches: ["main"]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Existing tag to attach the wheel to (example: v0.1.2). Leave blank to only build."
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+# One publish per ref at a time, so two quick pushes to main cannot race on
+# deleting and recreating the edge release.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      tag: ${{ steps.release.outputs.tag }}
+      kind: ${{ steps.release.outputs.kind }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install package with dev extras (includes build)
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e ".[dev]"
+
+      - name: Lint
+        run: python -m ruff check .
+
+      - name: Run tests
+        run: python -m pytest -q
+
+      - name: Resolve release tag
+        id: release
+        shell: bash
+        env:
+          INPUT_RELEASE_TAG: ${{ inputs.release_tag }}
+        run: |
+          tag=""
+          kind=""
+          if [[ "${GITHUB_EVENT_NAME}" == "push" && "${GITHUB_REF_TYPE}" == "tag" ]]; then
+            tag="${GITHUB_REF_NAME}"; kind="version"
+          elif [[ "${GITHUB_EVENT_NAME}" == "push" && "${GITHUB_REF}" == "refs/heads/main" ]]; then
+            tag="edge"; kind="edge"
+          elif [[ "${GITHUB_EVENT_NAME}" == "workflow_dispatch" && -n "${INPUT_RELEASE_TAG}" ]]; then
+            tag="${INPUT_RELEASE_TAG}"; kind="version"
+          fi
+          echo "tag=${tag}" >> "$GITHUB_OUTPUT"
+          echo "kind=${kind}" >> "$GITHUB_OUTPUT"
+
+      - name: Stamp edge version
+        if: steps.release.outputs.kind == 'edge'
+        shell: bash
+        run: |
+          base=$(python -c 'import tomllib; print(tomllib.load(open("pyproject.toml","rb"))["project"]["version"])')
+          python scripts/set_version.py "${base}+edge.${GITHUB_RUN_NUMBER}"
+
+      - name: Build wheel
+        run: python -m build --wheel
+
+      - name: Write the SBOM
+        run: python scripts/make_sbom.py dist/*.whl --out dist/sbom.cdx.json
+
+      # ui/about.json needs about/about.toml (docs/ABOUT.md); until a repo has one,
+      # the About steps are skipped with a notice so CI stays green.
+      - name: Look for about/about.toml
+        id: about
+        shell: bash
+        run: |
+          if [[ -f about/about.toml ]]; then
+            echo "present=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::notice::about/about.toml is missing; skipping ui/about.json (see docs/ABOUT.md)"
+            echo "present=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Generate ui/about.json
+        if: steps.about.outputs.present == 'true'
+        env:
+          RELEASE_TAG: ${{ steps.release.outputs.tag }}
+        run: python scripts/make_about.py --sbom dist/sbom.cdx.json --tag "${RELEASE_TAG}" --out ui/about.json
+
+      - name: Check the committed ui/about.json is current
+        if: steps.about.outputs.present == 'true'
+        # A warning, not a failure: dependencies float, so an upstream release can change the
+        # generated software list with no code change here. The wheel always ships the fresh copy.
+        run: |
+          python scripts/make_about.py --check ui/about.json || \
+            echo "::warning::ui/about.json is out of date (a dependency or about.toml changed). The wheel uses the regenerated copy; regenerate and commit it."
+
+      - name: Rebuild the wheel with the fresh ui/about.json
+        if: steps.about.outputs.present == 'true'
+        run: |
+          rm -rf build dist/*.whl
+          python -m build --wheel
+
+      - name: Check every ui/ file is in the wheel
+        run: python scripts/check_wheel_ui.py dist/*.whl
+
+      - name: Check version matches the tag
+        if: steps.release.outputs.kind == 'version'
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ steps.release.outputs.tag }}
+        run: |
+          tag="${RELEASE_TAG}"
+          want="${tag#v}"
+          py_ver=$(python -c 'import tomllib; print(tomllib.load(open("pyproject.toml","rb"))["project"]["version"])')
+          manifest_ver=$(python -c 'import json; print(json.load(open("openhop-plugin.json"))["version"])')
+          echo "tag=${want} package=${py_ver} openhop-plugin.json=${manifest_ver}"
+          if [[ "${py_ver}" != "${want}" || "${manifest_ver}" != "${want}" ]]; then
+            echo "::error::version in pyproject.toml / openhop-plugin.json does not match tag ${tag}"
+            exit 1
+          fi
+          ls dist/*-"${want}"-py3-none-any.whl
+
+      - name: Write SHA-256 digest, catalogue entry and release notes
+        id: digest
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ steps.release.outputs.tag }}
+          RELEASE_KIND: ${{ steps.release.outputs.kind }}
+        run: |
+          min_repeater=$(python -c 'import json; print(json.load(open("openhop-plugin.json"))["min_repeater_version"])')
+          wheel=$(ls dist/*.whl)
+          name=$(basename "${wheel}")
+          version=$(python -c 'import tomllib; print(tomllib.load(open("pyproject.toml","rb"))["project"]["version"])')
+          sha=$(sha256sum "${wheel}" | awk '{print $1}')
+          (cd dist && sha256sum "${name}" > "${name}.sha256")
+
+          tag="${RELEASE_TAG}"
+          tag_args=()
+          [[ -n "${tag}" ]] && tag_args=(--tag "${tag}")
+          python scripts/catalogue_entry.py "${wheel}" "${tag_args[@]}" > dist/catalogue-entry.json
+
+          url="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/releases/download/${tag:-v${version}}/${name}"
+          {
+            if [[ "${RELEASE_KIND}" == "edge" ]]; then
+              echo "Rolling build of \`main\` at ${GITHUB_SHA::7}, replaced on every push."
+              echo "Edge version: \`${version}\`. For a fixed version, use a \`v*\` release."
+              echo
+            fi
+            if [[ "${RELEASE_KIND}" == "version" ]]; then
+              # This version's section of CHANGELOG.md, when it has one.
+              changes=""
+              if [[ -f CHANGELOG.md ]]; then
+                changes=$(awk -v v="## ${version}" '$0==v{f=1;next} /^## /{f=0} f' CHANGELOG.md)
+              fi
+              if [[ -n "${changes}" ]]; then
+                echo "## What's new in ${version}"
+                echo "${changes}"
+                echo
+                echo "---"
+                echo
+              fi
+            fi
+            echo "**Wheel:** \`${name}\` (version ${version})"
+            echo "**SHA-256:** \`${sha}\`"
+            echo
+            echo "#### Install on an openHop Repeater (${min_repeater} or newer)"
+            echo
+            echo "1. Download the wheel: ${url}"
+            echo "2. Optionally check it: \`sha256sum ${name}\` should print the SHA-256 above."
+            echo "3. On the repeater's **Plugins** page choose **Install** and upload the wheel."
+            echo
+            echo "Settings and data are kept across installs."
+            if [[ "${RELEASE_KIND}" == "edge" ]]; then
+              echo
+              echo "Edge versions sort above the release they are built from, so installing this build replaces that release."
+            fi
+            echo
+            echo "<details><summary>openHop plugin catalogue entry</summary>"
+            echo
+            echo '```json'
+            cat dist/catalogue-entry.json
+            echo '```'
+            echo
+            echo "</details>"
+          } > release-notes.md
+          cat release-notes.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: plugin-wheel
+          path: |
+            dist/*.whl
+            dist/*.sha256
+            dist/catalogue-entry.json
+            dist/sbom.cdx.json
+          if-no-files-found: error
+
+      - name: Upload release notes for the publish job
+        if: steps.release.outputs.kind != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-notes
+          path: release-notes.md
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    if: needs.build.outputs.kind != ''
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+
+    steps:
+      - name: Download wheel
+        uses: actions/download-artifact@v4
+        with:
+          name: plugin-wheel
+          path: dist
+
+      - name: Download release notes
+        uses: actions/download-artifact@v4
+        with:
+          name: release-notes
+
+      - name: Publish rolling edge release
+        if: needs.build.outputs.kind == 'edge'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        shell: bash
+        run: |
+          # Recreate rather than edit: the edge tag must move to this commit and
+          # wheels from an older version number must not linger as assets.
+          gh release delete edge --yes --cleanup-tag || true
+          gh release create edge dist/*.whl dist/*.sha256 dist/catalogue-entry.json dist/sbom.cdx.json \
+            --target "${GITHUB_SHA}" \
+            --prerelease \
+            --title "Edge build (main @ ${GITHUB_SHA::7})" \
+            --notes-file release-notes.md
+
+      - name: Attach wheel to versioned GitHub Release
+        if: needs.build.outputs.kind == 'version'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.build.outputs.tag }}
+          body_path: release-notes.md
+          generate_release_notes: true
+          files: |
+            dist/*.whl
+            dist/*.sha256
+            dist/catalogue-entry.json
+            dist/sbom.cdx.json

@@ -1,0 +1,23 @@
+{
+  "schema": 1,
+  "id": "advisor",
+  "name": "Advisor",
+  "version": "0.1.0",
+  "description": "An example openHop plugin made from openhop-plugin-starter.",
+  "runtime": {
+    "type": "python",
+    "entrypoint": "openhop-advisor"
+  },
+  "ui": {
+    "type": "application",
+    "entry": "ui/index.html"
+  },
+  "config": {
+    "defaults": {
+      "schema_version": 1,
+      "greeting": "Hello from Advisor",
+      "status_every_s": 30
+    }
+  },
+  "min_repeater_version": "1.1.4"
+}

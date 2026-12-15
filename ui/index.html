@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="en" class="dark" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<!-- Strict CSP: only our own files, no inline script or style, no plugins, no <base>. -->
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; object-src 'none'; base-uri 'none'; img-src 'self'">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<meta name="referrer" content="no-referrer">
+<title>Advisor</title>
+<link rel="icon" href="icon.png">
+<link rel="stylesheet" href="css/app.css">
+<script src="js/api.js"></script>
+</head>
+<body>
+<a class="skip" href="#view">Skip to content</a>
+<header class="top">
+  <div class="brand">
+    <img class="logo" src="icon.png" alt="" width="44" height="44">
+    <h1 class="display">Advisor</h1>
+  </div>
+  <div id="pill" class="pill load" role="status">Loading</div>
+</header>
+<main id="view" class="content" tabindex="-1"></main>
+<noscript><p class="pad">This page needs JavaScript.</p></noscript>
+<script src="js/about.js"></script>
+<script src="js/app.js"></script>
+</body>
+</html>

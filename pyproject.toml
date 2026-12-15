@@ -1,0 +1,56 @@
+[build-system]
+requires = ["setuptools>=77", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "openhop-advisor-plugin"
+version = "0.1.0"
+description = "An example openHop plugin made from openhop-plugin-starter"
+readme = "README.md"
+requires-python = ">=3.10"
+license = "MIT"
+license-files = ["LICENSE"]
+dependencies = []
+
+[project.optional-dependencies]
+dev = ["pytest>=8.2.0", "pytest-asyncio>=0.23.0", "ruff>=0.6.0", "build>=1.2"]
+
+[project.urls]
+Homepage = "https://github.com/zfouts/openhop-advisor-plugin"
+
+[project.scripts]
+openhop-advisor = "advisor.main:main"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["advisor*"]
+
+# openHop finds the manifest under share/openhop/plugins/<id>/ and serves the UI from there.
+# Every ui/ subdirectory needs its own line, or its files are left out of the wheel
+# (scripts/check_wheel_ui.py catches that in CI).
+[tool.setuptools.data-files]
+"share/openhop/plugins/advisor" = ["openhop-plugin.json", "config.default.json"]
+"share/openhop/plugins/advisor/ui" = ["ui/index.html", "ui/icon.png", "ui/*.json"]
+"share/openhop/plugins/advisor/ui/css" = ["ui/css/*.css"]
+"share/openhop/plugins/advisor/ui/js" = ["ui/js/*.js"]
+"share/openhop/plugins/advisor/ui/fonts" = ["ui/fonts/*.ttf", "ui/fonts/OFL.txt"]
+
+# Read by scripts/catalogue_entry.py for the openHop plugin catalogue entry.
+[tool.openhop-starter]
+repository = "zfouts/openhop-advisor-plugin"
+category = "utility"
+tags = ["example", "starter"]
+logo = "ui/icon.png"
+
+[tool.pytest.ini_options]
+addopts = "-q"
+testpaths = ["tests"]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+
+[tool.ruff]
+line-length = 100
+target-version = "py310"
+
+[tool.ruff.lint]
+select = ["E", "F", "W"]
