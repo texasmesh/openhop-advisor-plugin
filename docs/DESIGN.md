@@ -528,3 +528,72 @@ Draft security rules (to be revised by the threat-model delta):
    blank-login confirm as now.
 7. After a reboot (uptime < 6 h): neighbour-table and link-margin rules say "not enough data:
    the table refills after a reboot".
+
+### Revision 3a: threat-model delta accepted (overrides the draft C1-C8 and the phase wiring above)
+
+**Structural change:** CoreScope fetching is its **own task**, started before the companion
+session and never awaited inside `_companion_lock` or before cleanup; 20 s wall budget per
+review; blocking I/O in `asyncio.to_thread`. Phases 3 and 6 still *display* its results (events
+are emitted by the CoreScope task with `phase` set). The mesh session never waits on CoreScope;
+rules run after both finish (or CoreScope's budget expires → source state `unreachable`).
+
+Binding requirements (MUST unless SHOULD; each has a test):
+- **C1 URL canonical form**: https; port absent or 443; no userinfo/query/fragment; path "" or
+  "/". Host must be a hostname (reject anything `ipaddress`/`socket.inet_aton` parse: `127.1`,
+  `2130706433`, `0x7f.1`, bracketed IPv6). IDNA → A-label; LDH labels; ≥ 1 dot; ≤ 253 chars;
+  stored and displayed as the A-label. Curated list is a code constant.
+- **C2 Resolve, vet, pin**: `getaddrinfo(host + ".", 443, SOCK_STREAM)` once per call in a
+  thread under the deadline; every address must pass `_public()` (unwrap IPv4-mapped, 6to4,
+  Teredo; deny 64:ff9b::/96 and 64:ff9b:1::/48; require `is_global`, not multicast; explicit
+  deny list 0/8, 10/8, 100.64/10, 127/8, 169.254/16, 172.16/12, 192.0.0/24, 192.168/16,
+  198.18/15, 240/4, ::/128, ::1, fc00::/7, fe80::/10, plus cluster CIDRs as constants); any
+  failure refuses the whole call; connect only to a vetted sockaddr; then
+  `ctx.wrap_socket(s, server_hostname=host)` and `HTTPSConnection(host, 443, context=ctx)` with
+  `conn.sock` preset (no second lookup).
+- **C3 Transport**: `ssl.create_default_context()`, TLS ≥ 1.2, hostname checked, no insecure
+  option; GET only on the fixed path allowlist; key `[0-9a-f]{64}` before formatting; 3xx = fail;
+  only 200 and 404 meaningful; no `urllib.request`, no `set_tunnel` (proxy env vars never apply).
+- **C4 Limits**: one 8 s wall-clock deadline (DNS → body) enforced by a watchdog that shuts the
+  socket; `Accept-Encoding: identity`, refuse any other `Content-Encoding`, never decompress;
+  `Content-Type: application/json` required; body ≤ 1 MiB (Content-Length checked first, bytes
+  counted while streaming); `json.loads(parse_constant=raise)`, RecursionError/ValueError caught,
+  non-finite floats rejected; one CoreScope call in flight process-wide.
+- **C5 Isolation**: as the structural change above. Test: with a hanging CoreScope, time to
+  `setperm` equals CoreScope-off within 1 s.
+- **C6 Budgets**: reviews 6 calls each and 30/hour; Test button 1 per 10 s and 10/hour; global
+  40/hour; cache in memory only, keyed (instance, path), 10 min, cleared on instance change,
+  disable, forget and forget_all. Errors reported only as categories `not_public`, `connect`,
+  `tls`, `timeout`, `not_corescope`, `too_large`, `not_found`.
+- **C7 What is sent**: only the target key, in the path; no Advisor key, names, cookies, auth,
+  Referer; User-Agent `openhop-advisor/<major.minor>`.
+- **C8 Config**: validated on every use; snapshotted at review start; the active instance
+  (A-label) shown in the review header and on every CoreScope-sourced fact and event; SHOULD show
+  "instance changed <time>" on the settings card.
+- **C9 Outside data in rules**: Mesh Lens and CoreScope facts can only raise `check` or context;
+  every command argument comes only from repeater-read values; the repeater wins on disagreement;
+  new template exactly `set path.hash.mode 1`; `path-id` counts a colliding node only if
+  corroborated (present in Mesh Lens `map.nodes` with `first_seen` ≥ 24 h ago and
+  `advert_count` ≥ 2, or seen in a CoreScope path); remote strings never in `title`,
+  `takeaway`, learned-board `text` or commands — they go in separate fields rendered as text.
+- **C10 Mesh Lens read**: path derived from Advisor's own plugin dir (never config);
+  `O_RDONLY|O_NOFOLLOW|O_NONBLOCK|O_CLOEXEC`, `fstat` → `S_ISREG`, ≤ 4 MiB by fstat then
+  `read(cap+1)`, in a thread; fresh = `updated_at` within 600 s and ≤ 60 s in the future; schema
+  checked (finite in-range lat/lon, names cleaned ≤ 32).
+- **C11 Events**: built from service templates; `reply` carries CLI text only for allowlisted
+  reads and the revoke; telemetry/owner info summarised (A13 holds); no exception text or IPs,
+  error categories only; ≤ 300 events; runtime rewrites ≤ 1/s (SHOULD); Forget purges events and
+  the cache.
+- **C12 Fix 6**: a `setperm` reply clears the ledger only if: text is exactly `OK`; it came from
+  `cli()` for `revoke_command(own key)` under the existing pk6/CLI_DATA/stale-window rules; its
+  timestamp (V3 frame bytes 12-16) ≥ the `server_time` of a login in the same session (else fall
+  back to the blank-login confirm); entry `advisor_key` equals the session key; compare-and-clear
+  on `since`; `REVOKE_RESERVE` covers the one resend. No reply is normal (the firmware addresses
+  it to the next ACL client after the array shift) → blank-login confirm as before.
+- **C13 Docs**: About, ATTRIBUTION, SBOM egress ("nothing outside openHop and the mesh unless you
+  turn on CoreScope"); the notice also says the CoreScope operator sees your public IP; CoreScope
+  (GPL-3.0) used over its API only.
+
+Accepted risks: the CoreScope operator sees the homelab IP and review timing; `/api/perf`
+publishes slow request paths (CoreScope's design; disclosed); an openHop session can repoint the
+instance (it can already export keys); community-observer data can be wrong (bounded by C9);
+a reboot within 5 s of `setperm` restores the ACL entry (caught by the next review's checks).
