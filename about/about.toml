@@ -59,11 +59,11 @@ license_file = "ui/fonts/OFL.txt"
 notes = "Page and panel titles (ui/fonts/Michroma-Regular.ttf). Copyright 2011 The Michroma Project Authors."
 
 [[bundled]]
-name = "Advisor icon"
+name = "Advisor logo"
 kind = "artwork"
 license = "MIT"
-url = "https://github.com/zfouts/openhop-advisor-plugin/blob/main/ui/icon.png"
-notes = "ui/icon.png. The starter template's placeholder icon (a plug); part of this project, under its license."
+url = "https://github.com/zfouts/openhop-advisor-plugin/blob/main/docs/logo.png"
+notes = "ui/icon.png and docs/logo.png. Provided by the project owner; part of this project, under its license."
 
 [[acknowledgements]]
 text = "MeshCore firmware (MIT), whose source Advisor's rules are based on (checked at repeater-v1.19.0), and whose protocols Advisor speaks."
