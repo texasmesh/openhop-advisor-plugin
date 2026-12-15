@@ -141,7 +141,9 @@ jobs:
             echo "::error::version in pyproject.toml / openhop-plugin.json does not match tag ${tag}"
             exit 1
           fi
-          ls dist/*-"${want}"-py3-none-any.whl
+          # Wheel names carry the normalised version (0.0.1-beta -> 0.0.1b0).
+          norm=$(python -c 'import sys; from packaging.version import Version; print(Version(sys.argv[1]))' "${want}")
+          ls dist/*-"${norm}"-py3-none-any.whl
 
       - name: Write SHA-256 digest, catalogue entry and release notes
         id: digest
@@ -267,6 +269,7 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ needs.build.outputs.tag }}
+          prerelease: ${{ contains(needs.build.outputs.tag, '-') }}
           body_path: release-notes.md
           generate_release_notes: true
           files: |

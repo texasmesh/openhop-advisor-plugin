@@ -66,7 +66,12 @@ def main() -> int:
         )
 
     wheel = args.wheel
-    expected = f"{project['name'].replace('-', '_')}-{version}-py3-none-any.whl"
+    try:  # wheel names carry the normalised version (0.0.1-beta -> 0.0.1b0)
+        from packaging.version import Version
+        wheel_version = str(Version(version))
+    except ImportError:
+        wheel_version = version
+    expected = f"{project['name'].replace('-', '_')}-{wheel_version}-py3-none-any.whl"
     if wheel.name != expected:
         raise SystemExit(f"wheel filename {wheel.name} != expected {expected}")
 

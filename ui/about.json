@@ -2,7 +2,7 @@
   "schema": 1,
   "name": "Advisor",
   "id": "advisor",
-  "version": "0.1.0",
+  "version": "0.0.1b0",
   "repository": "zfouts/openhop-advisor-plugin",
   "summary": "Advisor reviews a MeshCore repeater you operate, over the mesh, and tells you what to change: noise floor, channel load, neighbours, delays, flood limits, duty cycle and more, with the commands to run. It uses its own openHop companion (bound to 127.0.0.1, never advertises). Reviews are guest by default; an admin review for settings is opt-in, and afterwards Advisor removes its own access. It never changes configuration, never sees your password, and contacts nothing outside openHop and the mesh.",
   "copyright": "Copyright (c) 2026 openhop-advisor-plugin contributors",
@@ -102,6 +102,6 @@
   "sbom": {
     "format": "CycloneDX 1.5",
     "components": 2,
-    "url": "https://github.com/zfouts/openhop-advisor-plugin/releases/download/v0.1.0/sbom.cdx.json"
+    "url": "https://github.com/zfouts/openhop-advisor-plugin/releases/download/v0.0.1b0/sbom.cdx.json"
   }
 }
