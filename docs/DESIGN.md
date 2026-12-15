@@ -257,3 +257,93 @@ pubkey, name, started_at, finished_at, window_s, role, fw, snapshot_json, findin
    findings only recommend commands the operator runs by hand?
 5. Can a different local process connect to Advisor's companion port (first-come wins) and
    impersonate it while it is idle? Is that worse than the status quo for OpenBot?
+
+---
+
+## Revision 1: threat model accepted (these override the draft above)
+
+**Owner decision (2026-12-15): self-revoke.** An admin login makes the remote repeater save
+Advisor's key as a permanent admin (written to flash, never evicted, blank-password re-login
+works even after the password changes: firmware `MyMesh.cpp:103-147`, `ClientACL.cpp`), and
+openHop exposes companion private keys to any session (`config_export?include_secrets`), any
+local process (`CMD_EXPORT_PRIVATE_KEY`) and every plugin (shared uid). So:
+- Reviews are **guest by default**. "Also check settings (needs admin; Advisor removes its
+  access afterwards)" is an explicit opt-in.
+- The read-only rule becomes: **Advisor never changes a repeater's configuration; the only
+  write it ever sends is `setperm <its own key> 0`, which removes its own access.**
+  (`setperm` with the guest role deletes the ACL entry: `ClientACL.cpp:129-140`.)
+- `CMD_LOGOUT` is never used (openHop sends CLI text `logout`, which the firmware doesn't
+  know; the ACL entry stays).
+
+Binding requirements (MUST for 1.0 unless marked SHOULD). Each has a test.
+
+- **A1 Self-revoke.** After every review where the login was admin, the final mesh action is
+  `setperm <own pubkey hex> 0` (own key from `SELF_INFO`, no other argument), on done, cancel,
+  failure and timeout paths. Don't trust its "OK" reply: confirm with A2.
+- **A2 Revocation ledger** `<data>/revoke.json` (0600, atomic). `prepare` with
+  `admin: true` adds `{pubkey, name, since}` **before** the page logs in. An entry clears only
+  when a blank-password `CMD_SEND_LOGIN` from Advisor comes back non-admin or fails. Pending
+  entries are retried (blank login → if admin: `setperm` → blank login again) at service
+  start and before each review. runtime.json `ledger.pending` drives a persistent page banner
+  "Advisor still has admin on X" with the manual command `setperm <advisor key> 0`. Remove /
+  Rotate key warn while the ledger is non-empty.
+- **A3 Admin opt-in** as above; default role guest.
+- **A4 Companion hygiene.** Page creates the identity with `bind_address: 127.0.0.1` and
+  verifies it on the listed identity; the service refuses a non-loopback host. The service
+  holds the TCP connection only during a review / ledger retry. EOF mid-review = fail with
+  "another client took the companion", ledger kept.
+- **A5 Target pinning.** Page shows the full 64-hex key with the first 8 hex emphasised;
+  warns on duplicate names among adverts and on a known name with a new key (store pins
+  name → pubkey after the first review); logs in only to the exact pubkey `prepare` echoed.
+- **A6 Password field.** `type=password`, `autocomplete="off"`, unique name/id, no username
+  field in the same form, `data-lpignore="true"`, `data-1p-ignore`; cleared in `finally`
+  (success, error, timeout) and on `visibilitychange` hidden; never in URLs, console, errors,
+  config, `_cmd`, runtime, store, about. Label: "Sent over the mesh, encrypted to <key8>".
+  Static test: the password variable appears only in the login call.
+- **A7 Frame allowlist at one chokepoint** (companion `_send_frame`): APP_START, DEVICE_QUERY,
+  GET_DEVICE_TIME, GET_CONTACT_BY_KEY, ADD_UPDATE_CONTACT, SYNC_NEXT_MESSAGE, SEND_STATUS_REQ,
+  SEND_TELEMETRY_REQ, SEND_BINARY_REQ (request types 6, 7 only), SEND_LOGIN (empty password
+  only), SEND_TXT_MSG (txt_type 1 only, text passing A8). Everything else raises `NotAllowed`.
+  Test iterates 0-255.
+- **A8 CLI allowlist**: exactly `contracts.CLI_READS` plus `setperm <own key> 0` (anchored,
+  bound to own key). Refuse anything containing `|`, `\n`, `\r`, and anything else.
+- **A9 Parser bounds**: neighbours count ≤ 11 and ≤ (len − 4)/(prefix + 5), ≤ 5 pages; CLI reply
+  ≤ 160 bytes; owner info ≤ 3 lines, each ≤ 64 chars, C0/C1/bidi stripped; LPP stops at an
+  unknown type; status fields only when the firmware version provides them. Fuzz: 10 000
+  random/truncated payloads raise only `ParseError`.
+- **A10 Commands from templates only**: finding commands are built from `contracts.COMMAND_TEMPLATES`
+  with service-formatted numbers and validated against their regexes on output; no remote text
+  ever appears in a command.
+- **A11 Reply correlation**: one CLI request outstanding; accept replies only from the
+  target's key prefix and txt_type CLI_DATA; replies after a timeout are dropped, never
+  assigned to the next request.
+- **A12 Airtime**: one review at a time; ≤ 6 reviews per hour total; ≤ 1 per repeater per
+  10 min; ≤ 45 mesh requests per review (service-side counter, `BudgetExceeded`); abort the
+  phase after 3 consecutive timeouts; keepalive (`GET_DEVICE_TIME`) is local only.
+- **A13 Telemetry**: request base telemetry only; drop GPS LPP types (136) before storing.
+  (openHop's frame server hard-codes all flags for the remote form; we drop location on parse.)
+- **A14 Storage**: `<data>` 0700, db 0600, parameterised SQL; `_cmd forget {pubkey}` and
+  `forget_all`; runtime.json holds only the current report.
+- **A15 `_cmd`**: strict arg allowlists; `review.pubkey` must equal a pubkey prepared in the
+  last 10 min; `role` is advisory (decides what to try, never what is allowed).
+- **A16 (SHOULD)** CLI correlation via the firmware's `NN|` echo prefix: not in 1.0 (unverified
+  on older firmware); A11 ordering instead.
+- **A17 (SHOULD)** Remove / Uninstall runs ledger revocation first and blocks if any fail.
+- **A18 (SHOULD)** Logs never contain login or CLI frame payloads.
+
+### Contract changes
+
+- `prepare` args: `pubkey` (64 hex), `name` (≤ 32 chars, display only), `admin` (bool).
+  Result `{"ready": true, "pubkey", "name", "advisor_key"}`.
+- `review` args: `pubkey`, `window_s`, `role`, `fw_level`. Before the CLI phase the service
+  sends `ver`; no reply after one retry → settings recorded unknown, CLI phase skipped.
+- New `_cmd`: `forget {pubkey}`, `forget_all {}`, `revoke_retry {}` → `{"pending": [...]}`.
+- runtime.json adds `"ledger": {"pending": [{"pubkey","name","since","last_error"}]}` and
+  `"advisor_key": "<64 hex>|null"`.
+- Status window samples: requests are budgeted (A12): 3 (owner, telemetry, ver) + ≤ 5
+  neighbour pages + N status (≤ 7) + ≤ 18 settings + 1 setperm + 2 blank logins ≤ 36 < 45.
+
+Accepted risks: password crosses browser → openHop over the same HTTP as the openHop sign-in;
+openhop_core holds it in memory until the login reply; all plugin pages share one origin and
+JWT; a live admin review can be hijacked by a local process for its duration (bounded by A1,
+A12). openHop's own key exposure is a platform issue (not contributed upstream).
