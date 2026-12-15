@@ -226,6 +226,8 @@ RULE_ORDER: tuple[str, ...] = (
     "link-margin", "colocated", "prefix-collision", "txdelay", "direct-txdelay", "rxdelay",
     "flood-max", "flood-advert", "duty-cycle", "loop-detect", "agc", "battery", "clock",
     "firmware",
+    # Revision 3: rules fed by context sources (Mesh Lens, CoreScope)
+    "path-id", "link-distance", "advert-history", "link-asymmetry", "heard-trend",
 )
 
 # A10: every command a finding may show. Numbers are formatted by the rules, never copied.
@@ -248,6 +250,7 @@ COMMAND_TEMPLATES: dict[str, re.Pattern] = {
     "clear_stats": re.compile(r"clear stats"),
     "clock_sync": re.compile(r"clock sync"),
     "discover": re.compile(r"discover\.neighbors"),
+    "set_path_hash_mode_1": re.compile(r"set path\.hash\.mode 1"),   # Revision 3a C9: exactly this
 }
 
 
@@ -275,3 +278,139 @@ MIN_SECONDS_BETWEEN_SAME_TARGET = 600
 MAX_CONSECUTIVE_TIMEOUTS = 3
 KEEPALIVE_S = 60
 PREPARE_VALID_S = 600
+
+
+# ======================================================================================
+# Revision 3 / 3a (0.0.2-beta): live review events, context sources. See docs/DESIGN.md.
+# ======================================================================================
+
+PHASES: tuple[str, ...] = (
+    "login", "identify", "neighbours", "settings", "counters", "history", "cleanup")
+SOURCES: tuple[str, ...] = ("repeater", "meshlens", "corescope", "advisor")
+EVENT_STATES: tuple[str, ...] = (
+    "sent", "answered", "no_answer", "retrying", "skipped", "failed", "note")
+TOPICS: tuple[str, ...] = ("radio", "traffic", "links", "settings", "path_ids", "power_clock")
+MAX_EVENTS = 300
+EVENT_TITLE_MAX, EVENT_WHY_MAX, EVENT_TEXT_MAX = 80, 120, 160
+LEARNED_PER_TOPIC_MAX = 12
+
+
+class Event(TypedDict):
+    seq: int                    # 1, 2, 3 ... per review; updated in place by seq
+    t: float                    # wall time the step started
+    phase: str                  # one of PHASES
+    step: str                   # machine id, e.g. "cli.txdelay", "corescope.health"
+    source: str                 # one of SOURCES
+    state: str                  # one of EVENT_STATES
+    title: str                  # plain language, from a service template; never remote text
+    why: Optional[str]
+    request: Optional[str]      # exact request; keys shortened to 6 hex + "…"
+    reply: Optional[str]        # allowlisted CLI reply text (cleaned) or a service summary
+    ms: Optional[int]           # duration once finished
+    takeaway: Optional[str]     # service template text; never remote text
+    topic: Optional[str]        # one of TOPICS when the takeaway belongs on the board
+    instance: Optional[str]     # CoreScope A-label host for corescope events, else None
+    remote: Optional[str]       # remote text (a name), cleaned; rendered separately as text
+
+
+class LearnedItem(TypedDict):
+    text: str                   # service template text; never remote text
+    sources: list[str]          # subset of SOURCES
+    provisional: bool           # True while the review is still collecting
+    remote: Optional[str]       # remote text, rendered separately as text
+
+
+# Review runtime gains: "events": [Event], "learned": {topic: [LearnedItem]},
+# "phases": {phase: {"state": "todo|running|done|skipped", "result": str|None,
+#                    "reason": str|None}}, "sources": {...SourceStatus by source}.
+
+SOURCE_STATES: dict[str, tuple[str, ...]] = {
+    "meshlens": ("used", "off", "not_installed", "stale", "invalid"),
+    "corescope": ("used", "off", "unreachable", "not_found", "invalid"),
+}
+
+
+class SourceStatus(TypedDict):
+    state: str                  # one of SOURCE_STATES[source]
+    detail: Optional[str]       # short service text (a category, never an exception string)
+    updated_at: Optional[float]  # Mesh Lens file updated_at, or CoreScope fetch time
+    instance: Optional[str]     # CoreScope A-label host
+
+
+class MeshLensNode(TypedDict):
+    name: str                   # cleaned, <= NAME_MAX
+    type: str                   # "Repeater" | "Chat Node" | "Room Server" | "Sensor"
+    lat: float
+    lon: float
+    first_seen: Optional[float]
+    last_seen: Optional[float]
+    advert_count: Optional[int]
+
+
+class MeshLensContext(TypedDict):
+    target: Optional[MeshLensNode]
+    # repeaters sharing the target's first 1/2/3 bytes, excluding the target, from
+    # Mesh Lens "collisions": {"1": [{"pubkey","name","active"}], "2": [...], "3": [...]}
+    collisions: dict[str, list[dict]]
+    # repeaters with a position, keyed by the first 12 hex of the pubkey (<= 2000)
+    nodes: dict[str, MeshLensNode]
+
+
+class CoreScopeContext(TypedDict):
+    instance: str                               # A-label host
+    observers: Optional[list[dict]]             # health: direct observers hearing the target:
+                                                # [{"prefix": 12 hex, "name", "snr_db"}] (<= 200)
+    neighbours: Optional[list[dict]]            # neighbors: [{"prefix": 12 hex, "name", "count",
+                                                # "avg_snr_db"|None, "distance_km"|None}] (<= 200)
+    links: Optional[dict]                       # reach: {"bidirectional": int, "total": int}
+    heard_trend: Optional[dict]                 # analytics heardBy: {"recent_median_snr_db",
+                                                # "earlier_median_snr_db", "count"}
+    noise_history: Optional[list[dict]]         # observer metrics: [{"t", "dbm"}] (<= 400)
+    battery: Optional[list[dict]]               # [{"t", "mv"}] (<= 400)
+    clock: Optional[dict]                       # {"median_skew_s", "drift_s_per_day"}
+    relay: Optional[dict]                       # context only: {"count_24h", "observers"}
+
+
+# Snapshot gains (Revision 3):
+#   "context": {"sources": {"meshlens": SourceStatus, "corescope": SourceStatus},
+#               "meshlens": MeshLensContext | None, "corescope": CoreScopeContext | None}
+#   "settings_missing": [CliRead key]   # reads attempted that got no usable reply (fix 3)
+# Rules must treat an absent "context" as both sources off.
+
+# CoreScope client (Revision 3a C1-C7)
+CORESCOPE_INSTANCES: tuple[str, ...] = ("scope.txme.sh", "analyzer.meshtexas.org")
+CORESCOPE_TIMEOUT_S = 8.0
+CORESCOPE_BODY_MAX = 1 << 20
+CORESCOPE_PER_REVIEW, CORESCOPE_PER_HOUR = 6, 30
+CORESCOPE_TEST_MIN_GAP_S, CORESCOPE_TEST_PER_HOUR = 10.0, 10
+CORESCOPE_GLOBAL_PER_HOUR = 40
+CORESCOPE_CACHE_S = 600.0
+CORESCOPE_REVIEW_BUDGET_S = 20.0
+CORESCOPE_ERRORS: tuple[str, ...] = (
+    "not_public", "connect", "tls", "timeout", "not_corescope", "too_large", "not_found",
+    "invalid_url", "budget")
+# kind -> path template; {key} is a validated 64-hex pubkey. Priority order for a review.
+CORESCOPE_PATHS: dict[str, str] = {
+    "health": "/api/nodes/{key}/health",
+    "reach": "/api/nodes/{key}/reach?days=7",
+    "neighbors": "/api/nodes/{key}/neighbors",
+    "analytics": "/api/nodes/{key}/analytics?days=7",
+    "observer_metrics": "/api/observers/{key}/metrics?resolution=1h",
+    "battery": "/api/nodes/{key}/battery?days=7",
+    "clock_skew": "/api/nodes/{key}/clock-skew",
+    "node": "/api/nodes/{key}",
+    "stats": "/api/stats",          # Test button only
+}
+CORESCOPE_REVIEW_ORDER: tuple[str, ...] = (
+    "health", "reach", "neighbors", "analytics", "observer_metrics", "battery",
+    "clock_skew", "node")
+
+# Mesh Lens read (C10)
+MESHLENS_RUNTIME = ("meshlens", "data", "runtime.json")   # relative to the plugins dir
+MESHLENS_MAX_BYTES = 4 << 20
+MESHLENS_FRESH_S, MESHLENS_FUTURE_S = 600.0, 60.0
+MESHLENS_NODES_MAX = 2000
+
+# Config (page-owned): "context": {"meshlens": bool, "corescope": {"enabled": bool, "url": str}}
+CONTEXT_DEFAULTS = {"meshlens": True, "corescope": {"enabled": False, "url": ""}}
+REBOOT_RECENT_S = 6 * 3600       # fix 7

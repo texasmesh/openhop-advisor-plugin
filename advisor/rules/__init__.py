@@ -14,7 +14,7 @@ from typing import Callable
 from ..contracts import (
     RULE_ORDER, SEVERITY_ORDER, Finding, Snapshot, command_is_allowed,
 )
-from . import health, load, radio, settings
+from . import context, health, load, radio, settings
 from .common import counters, field_values, finding, fmt_version, fw_version, recent_neighbours
 
 __all__ = ["run_rules", "start_here", "summary"]
@@ -50,6 +50,11 @@ _RULES: dict[str, Rule] = {
     "battery": health.battery,
     "clock": health.clock,
     "firmware": health.firmware,
+    "path-id": context.path_id,
+    "link-distance": context.link_distance,
+    "advert-history": context.advert_history,
+    "link-asymmetry": context.link_asymmetry,
+    "heard-trend": context.heard_trend,
 }
 assert tuple(_RULES) == RULE_ORDER, "every rule in RULE_ORDER needs exactly one function"
 

@@ -17,6 +17,9 @@ from snapshots import (
 SETTINGS_RULES = {"repeat", "radio-saved", "txdelay", "direct-txdelay", "rxdelay", "flood-max",
                   "flood-advert", "duty-cycle", "loop-detect", "agc", "busy-wait"}
 
+CONTEXT_RULES = ("path-id", "link-distance", "advert-history", "link-asymmetry",
+                 "heard-trend")
+
 
 def run(snap: dict, rule_id: str | None = None) -> list[dict]:
     """run_rules, after checking every rule's raw output against the contract (A10 et al.)."""
@@ -63,7 +66,9 @@ def delta(field: str, d: int, **more) -> list[dict]:
 def test_healthy_snapshot_is_all_fine_and_every_rule_reports():
     found = run(make_snapshot())
     assert {f["severity"] for f in found} == {"fine"}
-    assert [f["id"] for f in found] == list(RULE_ORDER)
+    # Context rules (Revision 3) report nothing when their source is off; the snapshot here
+    # has no "context", so both sources are off.
+    assert [f["id"] for f in found] == [r for r in RULE_ORDER if r not in CONTEXT_RULES]
     assert all(not f["commands"] for f in found)
     assert start_here(found) == {"severity": "fine", "title": "Nothing to change",
                                  "finding_id": None}
@@ -122,7 +127,7 @@ def test_rule_that_raises_becomes_a_data_unknown(monkeypatch):
     bad = [f for f in found if f["title"] == "Rule noise-floor could not run"]
     assert len(bad) == 1 and bad[0]["id"] == "data" and bad[0]["severity"] == "unknown"
     assert not [f for f in found if f["id"] == "noise-floor"]
-    assert len(found) == len(RULE_ORDER)          # every other rule still ran
+    assert len(found) == len(RULE_ORDER) - len(CONTEXT_RULES)   # every other rule still ran
     assert start_here(found)["title"].endswith("some of the picture is missing")
 
 
