@@ -63,21 +63,33 @@ function str(v, max = 200) {
   return '';
 }
 
-/* openHop serves this page same-origin and signed in, so the session cookie is enough. If your
- * openHop also wants a bearer token, this looks for one where its own UI keeps it. */
+/* Sign-in (as OpenBot's page does it): openHop serves this page same-origin, so the session
+ * cookie usually suffices. If openHop also wants a bearer token we take it from ?token= (kept
+ * for later loads) or from where openHop's own UI stores it. A 401 hands over to onAuthNeeded,
+ * which app.js points at its "sign in again" banner. */
 const TOKEN_KEYS = ['pymc_jwt_token', 'openhop_token', 'auth_token', 'access_token', 'jwt', 'token'];
+function saveToken(t) {
+  try { sessionStorage.setItem('pymc_jwt_token', t); } catch (_) { /* storage blocked */ }
+  try { localStorage.setItem('pymc_jwt_token', t); } catch (_) { /* storage blocked */ }
+}
 function getToken() {
-  for (const get of [() => localStorage, () => sessionStorage]) {
+  try {
+    const q = new URLSearchParams(location.search).get('token');
+    if (q && q.trim()) { saveToken(q.trim()); return q.trim(); }
+  } catch (_) { /* ignore */ }
+  for (const get of [() => localStorage, () => sessionStorage, () => parent.localStorage, () => parent.sessionStorage]) {
     try {
       const s = get();
       for (const k of TOKEN_KEYS) { const v = s.getItem(k); if (v && v.trim()) return v.trim().replace(/^["']|["']$/g, ''); }
-    } catch (_) { /* storage blocked */ }
+    } catch (_) { /* cross-origin or blocked */ }
   }
   return '';
 }
+const authCtx = { onAuthNeeded: () => {}, onAuthOk: () => {} };
 
 /* One fetch wrapper for every call, so errors read the same everywhere: a network failure, a
- * signed-out session and an API error each become an Error with a sentence a person can act on. */
+ * signed-out session and an API error each become an Error with a sentence a person can act on.
+ * err.auth marks a 401, err.network an unreachable repeater. */
 async function api(method, url, body) {
   const headers = { Accept: 'application/json', 'Content-Type': 'application/json' };
   const t = getToken();
@@ -87,11 +99,23 @@ async function api(method, url, body) {
     res = await fetch(url, { method, headers, credentials: 'same-origin', cache: 'no-store',
       body: body === undefined ? undefined : JSON.stringify(body) });
   } catch (e) {
-    throw new Error('Cannot reach the repeater (' + e.message + ')');
+    const err = new Error('Cannot reach the repeater. Check your connection, then try again.');
+    err.network = true;
+    throw err;
   }
   const data = await res.json().catch(() => ({}));
-  if (res.status === 401) throw new Error('Sign-in required. Sign in to openHop, then reload this page.');
-  if (!res.ok || data.success === false) throw new Error(data.error || data.message || 'HTTP ' + res.status);
+  if (res.status === 401) {
+    authCtx.onAuthNeeded();
+    const err = new Error('Your openHop sign-in has expired. Sign in to openHop again.');
+    err.auth = true;
+    throw err;
+  }
+  authCtx.onAuthOk();
+  if (!res.ok || data.success === false) {
+    const err = new Error(str(data.error, 300) || str(data.message, 300) || 'HTTP ' + res.status);
+    err.status = res.status;
+    throw err;
+  }
   return data;
 }
 
@@ -112,8 +136,8 @@ async function fetchRuntime() {
 }
 
 /* app.js fills these in, so the mailbox code below can ask: what time is it on the repeater,
- * has the service finished command <id>, and please re-read runtime.json. */
-const cmdCtx = { now: () => Date.now(), isProcessed: () => false, refresh: async () => {} };
+ * has the service finished command <id>, what did it answer, and please re-read runtime.json. */
+const cmdCtx = { now: () => Date.now(), isProcessed: () => false, result: () => null, refresh: async () => {} };
 
 /* Command ids carry the REPEATER's clock (the service rejects ids more than 10 min old or 2 min
  * ahead), so a phone with a wrong clock still works. Format: c-<13-digit ms>-<random a-z0-9>. */
@@ -151,6 +175,29 @@ async function sendCmd(action, args) {
     }
     if (Date.now() > deadline) throw new Error('Another action is still waiting for the service. Try again in a moment.');
     await sleep(1000);
+    await cmdCtx.refresh();
+  }
+}
+
+/* Send a command and wait for the service's answer. Resolves with the result object; rejects
+ * with err.refused (the service said no, with its reason) or err.timeout. */
+async function runCmd(action, args, waitMs) {
+  const id = await sendCmd(action, args);
+  const until = Date.now() + (waitMs || 15000);
+  for (;;) {
+    const r = cmdCtx.result(id);
+    if (isObj(r)) {
+      if (r.ok) return isObj(r.result) ? r.result : {};
+      const err = new Error(str(r.error, 300) || 'no reason given');
+      err.refused = true;
+      throw err;
+    }
+    if (Date.now() > until) {
+      const err = new Error("The service didn't answer in " + Math.round((waitMs || 15000) / 1000) + ' seconds. Check that it is running, then try again.');
+      err.timeout = true;
+      throw err;
+    }
+    await sleep(500);
     await cmdCtx.refresh();
   }
 }
