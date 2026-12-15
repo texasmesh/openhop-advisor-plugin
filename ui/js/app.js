@@ -1,14 +1,15 @@
 'use strict';
-/* Advisor page, part 7: tabs, the sign-in and ledger banners, polling and boot.
- * Load order (index.html): api.js, ui.js, about.js, report.js, companion.js, review.js,
- * history.js, app.js. */
+/* Advisor page, part 9: tabs, the sign-in and ledger banners, polling and boot.
+ * Load order (index.html): api.js, ui.js, about.js, live.js, report.js, companion.js, context.js,
+ * review.js, history.js, app.js. */
 
 const POLL_MS = 2000, IDENT_MS = 60000;
 const els = {};
-const TABS = ['review', 'history', 'companion', 'about'];
+const TABS = ['review', 'history', 'settings', 'about'];
 
 // ---------------------------------------------------------------- tabs (WAI-ARIA tabs pattern)
 function showTab(id, focus) {
+  if (id === 'companion') id = 'settings';   // the tab's name before 0.0.2
   if (!TABS.includes(id)) id = 'review';
   S.tab = id;
   for (const t of TABS) {
@@ -20,7 +21,7 @@ function showTab(id, focus) {
   if (focus) $('#tab-' + id).focus();
   if (location.hash !== '#' + id) history.replaceState(null, '', '#' + id);
   if (id === 'about') renderAbout(els.about);
-  if (id === 'companion') loadIdentities().then(render);
+  if (id === 'settings') loadIdentities().then(render);
   render();
 }
 function initTabs() {
@@ -101,7 +102,7 @@ function drawLedger() {
       h('div', { class: 'banner-text' },
         h('h2', { class: 'banner-title', id: 'ledger-t' }, h('span', { class: 'sev-icon', 'aria-hidden': 'true', text: '!' }),
           'Advisor may still have admin access on: ' + list.map(nameOf).join(', ')),
-        h('p', { class: 'small', text: 'Advisor checks and removes its access after each review; ' + (list.length === 1 ? 'this one isn’t' : 'these aren’t') + ' confirmed yet. Until then, Rotate key and Remove are off on the Companion tab.' }),
+        h('p', { class: 'small', text: 'Advisor checks and removes its access after each review; ' + (list.length === 1 ? 'this one isn’t' : 'these aren’t') + ' confirmed yet. Until then, Rotate key and Remove are off on the Settings tab.' }),
         h('ul', { class: 'ledger-list' }, list.map(ledgerItem)), quiet),
       h('div', { class: 'actions' }, actionButton('Retry now', 'Retrying…', retryRevoke, 'primary')));
   });
@@ -116,7 +117,7 @@ function render() {
   paint(els.service, [s.level, s.title, s.msg], () => (s.title && s.level === 'bad' ? note('bad', s.title, s.msg) : null));
   if (S.tab === 'review') drawReview();
   else if (S.tab === 'history') drawHistory();
-  else if (S.tab === 'companion') drawCompanion();
+  else if (S.tab === 'settings') { drawCompanion(); drawContext(); }
 }
 async function refreshRuntime() {
   try {
@@ -144,6 +145,7 @@ function boot() {
   els.service = $('#service');
   els.about = h('div', { class: 'about-root', id: 'about' });
   els.companion = h('div');
+  els.context = h('div');
   cmdCtx.now = () => repeaterNow() * 1000;
   const results = () => (S.rt && isObj(S.rt.mailbox) && isObj(S.rt.mailbox.results) ? S.rt.mailbox.results : {});
   cmdCtx.isProcessed = (id) => isObj(results()[id]) || !!(S.rt && isObj(S.rt.mailbox) && Array.isArray(S.rt.mailbox.processed) && S.rt.mailbox.processed.includes(id));
@@ -154,7 +156,8 @@ function boot() {
 
   initReview($('#pane-review'));
   initHistory($('#pane-history'));
-  $('#pane-companion').append(els.companion);
+  $('#pane-settings').append(els.companion, els.context);
+  initContext(els.context);
   $('#pane-about').append(els.about);
   initTabs();
   showTab(location.hash.slice(1));
