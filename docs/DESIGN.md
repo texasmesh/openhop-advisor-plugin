@@ -392,3 +392,139 @@ Residual risks: the quiet window assumes a late
 reply arrives within 45 s of its request being given up; mesh-level duplicate replies are
 assumed suppressed by the mesh's packet dedup; logins the page makes through openHop's REST
 API outside prepare → review are not tracked.
+
+---
+
+## Revision 3 (draft for threat-model delta): 0.0.2-beta — live review view, context sources
+
+Owner decisions (2026-12-15):
+- **The page shows exactly what Advisor is doing**: a phase checklist with every exchange
+  (plain-language step, exact command and reply, timing, takeaway) plus a live "What it has
+  learned so far" board that becomes the report. No raw bytes.
+- **Optional context sources**, used by the rules with every fact tagged by source; the
+  repeater's own data wins on disagreement:
+  - **Mesh Lens** (if installed on the same repeater): on by default, local, read-only.
+  - **CoreScope**: off by default; one instance, picked from a list (scope.txme.sh,
+    analyzer.meshtexas.org) or a typed https URL. This **reverses the "no CoreScope"
+    decision** for Advisor; it is the first internet egress.
+- Ships with the seven fixes from the 0.0.1-beta live test (listed at the end).
+
+### Live view
+
+Phases (fixed order; a phase that doesn't apply is shown skipped with a one-line reason):
+
+| # | id | contents |
+|---|---|---|
+| 1 | `login` | Advisor's blank-password login: role, firmware level, repeater clock |
+| 2 | `identify` | owner info (retried once), telemetry; firmware from owner info, else from `ver` |
+| 3 | `neighbours` | repeater's table (paged); Mesh Lens positions and collisions; CoreScope reach/neighbours/health |
+| 4 | `settings` | admin only: `ver`, then each version-gated `get` |
+| 5 | `counters` | remaining status samples across the window, with a countdown |
+| 6 | `history` | CoreScope only: analytics (heard-by trend), observer noise history, battery, clock skew |
+| 7 | `cleanup` | `setperm <own key> 0` (resent once if no reply), confirm, disconnect |
+
+**Event contract** (`review.events`, appended by the service, published in runtime.json while
+a review runs, stored with the review in SQLite so History can replay it; ≤ 300 per review):
+
+```json
+{"seq": 17, "t": 1797371012.4, "phase": "neighbours", "step": "corescope.reach",
+ "source": "repeater|meshlens|corescope|advisor",
+ "state": "sent|answered|no_answer|retrying|skipped|failed|note",
+ "title": "Who hears it, from outside",          // plain language, ≤ 80 chars, no remote text
+ "why": "neighbours' view of this repeater",       // optional, ≤ 120 chars
+ "request": "GET /api/nodes/dddd9b…/reach?days=7",  // exact, keys shortened to 6 hex + …
+ "reply": "14 links",                              // summary or the CLI reply text (cleaned, ≤ 160)
+ "ms": 1100, "takeaway": "…", "topic": "links"}    // takeaway ≤ 160 chars
+```
+Events are updated in place by `seq` (sent → answered). No event ever contains a password
+(Advisor has none), CLI text other than the allowlisted reads and the revoke, or full keys
+other than the target's and Advisor's own (shown shortened).
+
+**Learned board**: `review.learned` = `{topic: [{"text", "sources": [...], "provisional": bool}]}`
+for topics `radio, traffic, links, settings, path_ids, power_clock`, maintained by the service
+from takeaways; at the end it is replaced by the report (same topics, final severities).
+Header: name, key, role, progress, `mesh_requests`/45, window timer, active sources.
+
+### Context sources
+
+Snapshot gains `context`:
+```json
+{"sources": {"meshlens": {"state": "used|off|not_installed|stale|invalid", "detail": "…", "updated_at": 0},
+             "corescope": {"state": "used|off|unreachable|not_found|invalid", "detail": "…", "instance": "scope.txme.sh"}},
+ "meshlens": {"target": {"lat","lon","first_seen","last_seen","advert_count"} | null,
+              "collisions": {"1": [{"pubkey","name","active"}], "2": [...], "3": [...]},
+              "positions": {"<12-hex prefix>": {"lat","lon","name"}}} | null,
+ "corescope": {"node": {...}, "health": {...}, "reach": {...}, "neighbors": {...},
+               "analytics": {...}, "observer_metrics": [...], "battery": {...}, "clock_skew": {...}} | null}
+```
+Every value is validated and capped before it enters the snapshot (types, ranges, string
+length, list length ≤ 200).
+
+**Mesh Lens read**: `<plugins>/meshlens/data/runtime.json` where `<plugins>` is the parent of
+Advisor's own plugin directory; opened read-only with O_NOFOLLOW, ≤ 4 MiB, used only if
+`updated_at` is within 600 s and `version` major is 1; keys used: `collisions`, `map.nodes`.
+Never written to; no `_cmd` sent to Mesh Lens.
+
+**CoreScope calls** (service-side; at most 6 per review, 30 per hour, cached 10 min per key):
+`/api/stats` (Test button only), `/api/nodes/{key}`, `/api/nodes/{key}/health`,
+`/api/nodes/{key}/reach?days=7`, `/api/nodes/{key}/neighbors`, `/api/nodes/{key}/analytics?days=7`,
+`/api/nodes/{key}/battery?days=7`, `/api/nodes/{key}/clock-skew`,
+`/api/observers/{key}/metrics?since=<7 days>&resolution=1h`. A 404 means "CoreScope doesn't know
+this repeater" (not an error). Priority within the 6: health, reach, neighbors, analytics,
+observer metrics, battery (clock-skew and node only if budget remains).
+
+### New and changed rules (all tag sources; "rule of thumb" where judgement)
+
+| id | sources | condition → severity |
+|---|---|---|
+| `path-id` | repeater + Mesh Lens | active repeaters sharing the target's prefix at its `path.hash.mode` size ≥ the firmware drop table value for its `loop.detect` (minimal {1:4,2:2,3:1}, moderate {1:2,2:1,3:1}, strict {1:1,2:1,3:1}) → check "loop detection may drop good floods" (`set loop.detect` one level lower, or `set path.hash.mode 1`); 1-byte mode with ≥ 3 sharing → check "1-byte path ID is crowded" (`set path.hash.mode 1`, needs neighbours ≥ 1.14) |
+| `link-distance` | repeater + Mesh Lens | neighbours with positions: margin vs distance; strong (> 12 dB) and < 0.3 km → supports `colocated`; weak (< 0 dB margin) and < 5 km → check "weak link to a nearby repeater" (rule of thumb) |
+| `advert-history` | Mesh Lens | target last heard by this openHop > 2 × flood.advert.interval → check "its adverts aren't reaching here" (context only when interval unknown) |
+| `link-asymmetry` | repeater + CoreScope | neighbours that are CoreScope direct observers of the target: pairs (target hears X at a dB, X hears target at b dB); ≥ 3 pairs and median(b − a) ≥ 6 dB → check "receive side weaker than transmit side" (causes: local noise, RX gain, feedline/LNA; caveat: transmit powers differ) (rule of thumb) |
+| `heard-trend` | CoreScope | analytics heardBy recent median SNR ≤ earlier median − 3 dB → check "heard less well lately" (rule of thumb) |
+| `noise-floor` (changed) | repeater (+ CoreScope history) | as before, merged into one finding; meaning mentions weak/garbled mesh traffic also raises it; with ≥ 48 h of observer noise history: classify steady / day-night (≥ 6 dB median difference 10:00-16:00 vs 00:00-05:00 local) / step change (date) and add it |
+| `battery` (changed) | + CoreScope | with ≥ 3 days of samples: overnight minimum falling ≥ 0.05 V/day → check "battery not keeping up" (rule of thumb) |
+| `clock` (changed) | + CoreScope | drift > 60 s/day → check "clock drifts" with `clock sync` |
+
+Context-only (shown on the board, never findings): relay counts, number of observers,
+Mesh Lens census.
+
+### Settings and privacy
+
+Config: `context: {"meshlens": true, "corescope": {"enabled": false, "url": ""}}` (page-owned,
+service validates). Settings card: Mesh Lens switch with found/freshness; CoreScope switch,
+instance list or https URL, **Test** (`_cmd corescope_test {}` → `/api/stats`), and the notice:
+"Advisor sends the public key of the repeater you review to this CoreScope server. Anyone running
+it could learn which repeater you're checking, and slow lookups appear on its public /api/perf
+page. Nothing else is sent."
+
+Draft security rules (to be revised by the threat-model delta):
+- **C1 URL**: https only; host from config; no userinfo/query/fragment/path other than `/`;
+  the host must resolve only to public unicast addresses (no loopback, private, link-local,
+  CGNAT, multicast, the pod/cluster ranges); connect to the resolved address that was checked
+  (no re-resolution between check and connect); no redirects; TLS verified.
+- **C2 Paths**: a fixed allowlist; the key is validated 64-hex before formatting; GET only.
+- **C3 Limits**: 8 s total timeout per call, 1 MiB body cap (streamed, abort beyond), JSON only,
+  6 calls per review, 30 per hour, 10-minute cache; User-Agent `openhop-advisor/<version>`.
+- **C4 Untrusted data**: schema-checked, capped; names cleaned like mesh text; never in commands
+  or titles; rendered as text only.
+- **C5 Failure isolation**: any CoreScope failure → source state + "not enough data"; never fails
+  the review.
+- **C6 Mesh Lens**: read-only, O_NOFOLLOW, size cap, freshness and schema checks; no writes.
+- **C7 Events**: no secrets; remote text cleaned and capped; bounded count; stored with reviews
+  (covered by Forget).
+- **C8 Docs**: About/ATTRIBUTION/SBOM egress list updated ("nothing outside openHop and the mesh
+  unless you turn on CoreScope"); CoreScope (GPL-3.0) is called over its API only, no code used.
+
+### Fixes from the 0.0.1-beta live test
+1. Firmware version from `ver` when owner info is lost (snapshot `firmware` updated).
+2. Owner info retried once.
+3. A setting whose reply is lost becomes "not enough data" in its rule (incl. `loop.detect`,
+   `multi.acks`); `data` lists missing settings; "Everything was read" only when true.
+4. `cad` before 1.17: "not in this firmware", not "unknown".
+5. One noise finding (merged), with the mesh-traffic caveat.
+6. Self-removal: the repeater's reply to `setperm <own key> 0` ("OK") is proof of removal
+   (clear immediately, compare-and-clear); no reply → resend once in the same session, then the
+   blank-login confirm as now.
+7. After a reboot (uptime < 6 h): neighbour-table and link-margin rules say "not enough data:
+   the table refills after a reboot".
