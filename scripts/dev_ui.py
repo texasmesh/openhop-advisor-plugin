@@ -19,7 +19,9 @@ Scenario switches (also settable live: GET /_dev/set?key=value, GET /_dev/reset)
   adverts=ok|empty|error|slow
   auth=1           every /api/ call answers 401
   service=down     runtime.json is empty (service not running)
-  ledger=0         start with an empty revocation ledger
+  ledger=0         start with an empty revocation ledger (default: one entry of each status)
+  cap=1            prepare fails: too many repeaters awaiting access removal
+  damaged=1        prepare fails: the access list file is damaged
   mismatch=1       prepare echoes a different pubkey (A5 abort test)
   limit=1          the hourly review limit is used up
   restart=1        create_identity answers "restart required"
@@ -63,9 +65,34 @@ def key(seed: str) -> str:
 HILL_A, HILL_B, RIDGE, HARBOUR = key("hilltop-a"), key("hilltop-b"), key("ridge"), key("harbour")
 DEFAULT_SCENARIO = {
     "companion": "0", "bind": "127.0.0.1", "adverts": "ok", "auth": "0",
-    "service": "up", "ledger": "1", "mismatch": "0", "limit": "0",
+    "service": "up", "ledger": "1", "mismatch": "0", "limit": "0", "cap": "0", "damaged": "0",
     "restart": "0", "delfail": "0", "speed": "14",
 }
+
+
+def ledger_entry(pk: str, name: str, status: str, now: float, **kw) -> dict:
+    e = {
+        "pubkey": pk, "name": name, "since": now - 5 * 3600, "advisor_key": key("advisor"),
+        "status": status, "last_error": None, "last_try": now - 120, "next_try": now + 600,
+        "tries": 2,
+    }
+    e.update(kw)
+    return e
+
+
+def ledger_fixture(now: float) -> list[dict]:
+    """One entry of each status, as the service reports them."""
+    return [
+        ledger_entry(RIDGE, "Ridge Top", "pending", now),
+        ledger_entry(key("valley"), "Valley Node", "still_admin", now,
+                     last_error="The repeater still lists Advisor as admin"),
+        ledger_entry(key("quarry"), "Quarry", "unconfirmed", now,
+                     last_error="The check login got no reply", next_try=None),
+        ledger_entry(key("old-key"), "Old Mill", "key_changed", now,
+                     advisor_key=key("older-advisor")),
+        ledger_entry(key("lost"), "Lost Key Hut", "unconfirmed", now,
+                     advisor_key=None, next_try=None),
+    ]
 
 
 def rid(t: float) -> str:
@@ -325,10 +352,7 @@ def fresh_state(sc: dict) -> dict:
                    "progress": 0, "started_at": None, "eta_s": None, "error": None,
                    "report": None},
         "job": None,
-        "ledger": [
-            {"pubkey": RIDGE, "name": "Ridge Top", "since": now - 5 * 3600,
-             "last_error": "The check login got no reply"}
-        ] if sc.get("ledger") != "0" else [],
+        "ledger": ledger_fixture(now) if sc.get("ledger") != "0" else [],
         "pins": {"Ridge Top": RIDGE, "Hilltop": HILL_A},
         "history": {}, "reports": {}, "reviews_at": [], "next_allowed": {}, "prepared": {},
     }
@@ -386,7 +410,8 @@ def adverts() -> list[dict]:
     rows = [
         {"pubkey": HILL_A, "node_name": "Hilltop", "last_seen": now - 240, "snr": 9.5,
          "rssi": -71, "zero_hop": True},
-        {"pubkey": HILL_B, "node_name": "Hilltop", "last_seen": now - 7200, "snr": -3.25,
+        # node_name uses a Cyrillic i: a look-alike of "Hilltop"
+        {"pubkey": HILL_B, "node_name": "H\u0456lltop", "last_seen": now - 7200, "snr": -3.25,
          "rssi": -112, "zero_hop": False},
         {"pubkey": RIDGE, "node_name": "Ridge Top", "last_seen": now - 900, "snr": 6.0,
          "rssi": -88, "zero_hop": True},
@@ -452,11 +477,16 @@ def run_cmd(st: dict, cmd: dict) -> dict:
             return {"ok": False, "error": "pubkey must be 64 hex"}
         if not advisor_key(st):
             return {"ok": False, "error": "no companion configured"}
+        if st["scenario"].get("cap") == "1":
+            return {"ok": False, "error": "too many repeaters awaiting access removal"}
+        if st["scenario"].get("damaged") == "1":
+            return {"ok": False, "error": "the access list file is damaged"}
         st["prepared"][pk] = now
-        if args.get("admin") and not any(e["pubkey"] == pk for e in st["ledger"]):
-            st["ledger"].append({
-                "pubkey": pk, "name": args.get("name", ""), "since": now, "last_error": None,
-            })
+        if not any(e["pubkey"] == pk for e in st["ledger"]):
+            st["ledger"].append(ledger_entry(
+                pk, args.get("name", ""), "pending", now, advisor_key=advisor_key(st),
+                last_try=None, next_try=now + 30, tries=0,
+            ))
         echo = key("someone-else") if st["scenario"].get("mismatch") == "1" else pk
         return {"ok": True, "result": {
             "ready": True, "pubkey": echo, "name": args.get("name", ""),
@@ -474,6 +504,8 @@ def run_cmd(st: dict, cmd: dict) -> dict:
             "guest", "read_only", "read_write", "admin"
         ):
             return {"ok": False, "error": "bad window_s or role"}
+        if args["role"] != "admin":   # the review's own login showed no admin access
+            st["ledger"] = [e for e in st["ledger"] if e["pubkey"] != pk]
         r = rid(now)
         name = (
             next((a["node_name"] for a in adverts() if a["pubkey"] == pk and a["node_name"]), "")
@@ -515,9 +547,15 @@ def run_cmd(st: dict, cmd: dict) -> dict:
         return {"ok": True, "result": {"forgotten": True}}
     if action == "revoke_retry":
         time.sleep(1.5)
-        st["ledger"] = []
-        return {"ok": True, "result": {"pending": []}}
+        busy = st["review"]["state"] in ("preparing", "running") and st["review"]["pubkey"]
+        st["ledger"] = [e for e in st["ledger"] if e["pubkey"] == busy]
+        return {"ok": True, "result": {"pending": st["ledger"]}}
     if action == "ledger_dismiss":
+        pk = args.get("pubkey")
+        if (st["review"]["state"] in ("preparing", "running") and st["review"]["pubkey"] == pk) or (
+            now - st["prepared"].get(pk, 0) < 60
+        ):
+            return {"ok": False, "error": "that repeater is being reviewed right now"}
         st["ledger"] = [e for e in st["ledger"] if e.get("pubkey") != args.get("pubkey")]
         return {"ok": True, "result": {"pending": st["ledger"]}}
     return {"ok": False, "error": "unhandled"}
@@ -555,12 +593,8 @@ def tick(st: dict) -> None:
     st["pins"][job["name"]] = pk
     st["reviews_at"].append(now)
     st["next_allowed"][pk] = now + 600
-    if job["role"] == "admin":   # keep the ledger non-empty: the banner shows after admin reviews
-        for e in st["ledger"]:
-            if e["pubkey"] == pk:
-                e["last_error"] = "The check login got no reply"
-    else:
-        st["ledger"] = [e for e in st["ledger"] if e["pubkey"] != pk]
+    # After the revoke the service confirms removal and drops the entry.
+    st["ledger"] = [e for e in st["ledger"] if e["pubkey"] != pk]
     st["review"].update(state="done", progress=1, step=None, eta_s=0, report=rep)
     st["job"] = None
 

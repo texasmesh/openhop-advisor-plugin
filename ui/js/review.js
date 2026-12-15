@@ -60,9 +60,23 @@ async function loadAdverts() {
   drawList(); drawSelection(); drawControls();
 }
 const norm = (n) => String(n || '').toLowerCase();
+/* Look-alike names: compare what a person would see, not the code points. Common Latin, Cyrillic
+ * and Greek homoglyphs fold to Latin, and 0 / 1 fold to o / l; used only for comparing. */
+const HOMOGLYPHS = {
+  'а': 'a', 'е': 'e', 'о': 'o', 'р': 'p', 'с': 'c', 'х': 'x', 'у': 'y', 'і': 'i', 'ј': 'j', 'ѕ': 's', 'ԁ': 'd', 'ɡ': 'g',
+  'α': 'a', 'ε': 'e', 'ο': 'o', 'ρ': 'p', 'τ': 't', 'χ': 'x', 'κ': 'k', 'μ': 'm', 'ν': 'n', 'η': 'h', 'β': 'b',
+  'ι': 'i', 'ζ': 'z', '0': 'o', '1': 'l',
+};
+function nameKey(n) {
+  const s = String(n || '').normalize('NFKC').toLowerCase()
+    .replace(/[\u200b-\u200f\u202a-\u202e\u2060-\u2069\ufeff]/g, '').replace(/\s+/g, ' ').trim();
+  let out = '';
+  for (const ch of s) out += HOMOGLYPHS[ch] || ch;
+  return out;
+}
 function dupNameSet() {
   const seen = new Map();
-  for (const a of RV.adverts || []) if (a.name) seen.set(norm(a.name), (seen.get(norm(a.name)) || 0) + 1);
+  for (const a of RV.adverts || []) if (a.name) seen.set(nameKey(a.name), (seen.get(nameKey(a.name)) || 0) + 1);
   return new Set([...seen].filter(([, n]) => n > 1).map(([k]) => k));
 }
 
@@ -85,9 +99,9 @@ function select(pk, source) {
 function selRisk() {
   const out = { dups: [], pin: '' };
   if (!RV.sel || !RV.sel.name) return out;
-  const n = norm(RV.sel.name);
-  out.dups = (RV.adverts || []).filter((a) => a.pubkey !== RV.sel.pubkey && norm(a.name) === n);
-  for (const [name, pk] of pins()) if (norm(name) === n && pk !== RV.sel.pubkey) { out.pin = pk; break; }
+  const n = nameKey(RV.sel.name);
+  out.dups = (RV.adverts || []).filter((a) => a.pubkey !== RV.sel.pubkey && a.name && nameKey(a.name) === n);
+  for (const [name, pk] of pins()) if (nameKey(name) === n && pk !== RV.sel.pubkey) { out.pin = pk; break; }
   return out;
 }
 const needSure = () => { const r = selRisk(); return r.dups.length > 0 || !!r.pin; };
@@ -154,7 +168,7 @@ async function startReview() {
     try { started = await runCmd('review', { pubkey: prep.pubkey, window_s: windowS, role, fw_level: fw }, 30000); } catch (e) {
       if (e.auth) throw e;
       throw failMsg('Logged in, but the review didn’t start', (e.refused ? 'The service said: ' + e.message : e.message)
-        + (role === 'admin' ? ' Advisor removes the admin access it was given; the banner at the top shows until that is confirmed.' : ''));
+        + ' Advisor tracks every login until it confirms it has no admin access left; if it can’t confirm, the banner above tells you what to do.');
     }
     if (started.started !== true) throw failMsg('The review didn’t start', 'The service didn’t confirm it. Try again in a moment.');
     RV.msg = admin && role !== 'admin'
@@ -289,7 +303,7 @@ function drawList() {
           h('span', { class: 'rep-line' }, h('span', { class: 'rep-name' + (a.name ? '' : ' muted'), text: a.name || 'No name' }), key8(a.pubkey)),
           h('span', { class: 'rep-meta' }, h('span', { text: meta }),
             a.zero ? badge('Zero hop', 'badge-zero', 'Heard directly, not through another repeater') : null,
-            a.name && dups.has(norm(a.name)) ? badge('Same name as another', 'badge-warn') : null)));
+            a.name && dups.has(nameKey(a.name)) ? badge('Same name as another', 'badge-warn') : null)));
     }));
   });
   rvEls.count.textContent = !all.length || !hits.length ? '' : hits.length > LIST_MAX
@@ -379,7 +393,7 @@ function drawStatus() {
       renderReport(r.report, { prefix: 'rv' })));
   } else if (state === 'failed') {
     paint(rvEls.status, ['failed', r.review_id, str(r.error, 300)], () => note('bad', 'The review of ' + name + ' didn’t finish',
-      (str(r.error, 300) || 'No reason was given.') + ' If Advisor had admin access, it removes it; the banner at the top stays until that is confirmed.'));
+      (str(r.error, 300) || 'No reason was given.') + ' Advisor tracks every login until it confirms it has no admin access left; if it can’t confirm, the banner above tells you what to do.'));
   } else if (state === 'cancelled') {
     paint(rvEls.status, ['cancelled', r.review_id], () => note('', 'Review of ' + name + ' cancelled', 'Anything already read was saved to History. Start again below when you’re ready.'));
   } else {

@@ -68,23 +68,41 @@ async function dismissLedger(e, name) {
   await refreshRuntime();
   render();
 }
+const nameOf = (e) => meshText(e.name, 32) || e.pubkey.slice(0, 8);
+const LEDGER_STATUS = {
+  still_admin: 'Still listed as admin after the removal command. Run the command below on the repeater.',
+  unconfirmed: 'The repeater didn’t answer the check. If it has a guest password, Advisor can’t confirm — remove it yourself.',
+  key_changed: 'Advisor’s key changed since this review. Remove the OLD key below by hand.',
+};
+function ledgerStatus(e) {
+  if (LEDGER_STATUS[e.status]) return LEDGER_STATUS[e.status];
+  const next = toEpoch(e.next_try);
+  return 'Not confirmed yet. ' + (next ? (next > repeaterNow() ? 'Next check in ' + inFuture(next) : 'Next check any moment now') : 'Next check soon')
+    + ' (Retry now to check sooner).';
+}
+function ledgerItem(e) {
+  const name = nameOf(e), ak = hex64(e.advisor_key);
+  return h('li', { class: 'ledger-item' },
+    h('p', { class: 'ledger-name' }, h('strong', { text: name }), ' ', key8(e.pubkey),
+      toEpoch(e.since) ? h('span', { class: 'hint inline', text: ' since ' + when(e.since) }) : null),
+    h('p', { class: 'small' }, ledgerStatus(e)),
+    str(e.last_error, 200) ? h('p', { class: 'hint', text: 'Last attempt: ' + str(e.last_error, 200) }) : null,
+    ak ? copyRow('setperm ' + ak + ' 0', 'setperm command for ' + name)
+      : h('p', { class: 'hint', text: 'Advisor’s key from that time isn’t known; on the repeater, list its admins with your own app and remove any you don’t recognise.' }),
+    actionButton('I removed it myself', 'Updating…', () => dismissLedger(e, name)));
+}
 function drawLedger() {
-  const list = ledgerPending(), key = advisorKey();
-  paint(els.ledger, [list, key], () => {
-    if (!list.length) return null;
-    const names = list.map((e) => meshText(e.name, 32) || e.pubkey.slice(0, 8));
-    const cmd = key ? 'setperm ' + key + ' 0' : '';
+  const all = ledgerPending(), list = all.filter((e) => !ledgerChecking(e)), checking = all.filter(ledgerChecking);
+  paint(els.ledger, [all, checking.map((e) => e.pubkey)], () => {
+    if (!all.length) return null;
+    const quiet = checking.map((e) => h('p', { class: 'muted small ledger-checking', role: 'status', text: 'Checking access on ' + nameOf(e) + '…' }));
+    if (!list.length) return h('div', { class: 'ledger-quiet' }, quiet);
     return h('section', { class: 'banner warn', 'aria-labelledby': 'ledger-t' },
       h('div', { class: 'banner-text' },
         h('h2', { class: 'banner-title', id: 'ledger-t' }, h('span', { class: 'sev-icon', 'aria-hidden': 'true', text: '!' }),
-          'Advisor may still have admin access on: ' + names.join(', ')),
-        h('p', { class: 'small', text: 'It removes its access after each review; ' + (list.length === 1 ? 'this one isn’t' : 'these aren’t') + ' confirmed yet. Advisor also retries before each review. To remove it yourself, run the command below on the repeater from your own admin login.' }),
-        h('ul', { class: 'ledger-list' }, list.map((e, i) => h('li', {},
-          h('p', { class: 'ledger-name' }, h('strong', { text: names[i] }), ' ', key8(e.pubkey),
-            toEpoch(e.since) ? h('span', { class: 'hint inline', text: ' since ' + when(e.since) }) : null),
-          str(e.last_error, 200) ? h('p', { class: 'hint', text: 'Last attempt: ' + str(e.last_error, 200) }) : null,
-          cmd ? copyRow(cmd, 'setperm command for ' + names[i]) : h('p', { class: 'hint', text: 'Advisor’s key isn’t known right now, so the command can’t be shown. Check the Companion tab.' }),
-          actionButton('I removed it myself', 'Updating…', () => dismissLedger(e, names[i])))))),
+          'Advisor may still have admin access on: ' + list.map(nameOf).join(', ')),
+        h('p', { class: 'small', text: 'Advisor checks and removes its access after each review; ' + (list.length === 1 ? 'this one isn’t' : 'these aren’t') + ' confirmed yet. Until then, Rotate key and Remove are off on the Companion tab.' }),
+        h('ul', { class: 'ledger-list' }, list.map(ledgerItem)), quiet),
       h('div', { class: 'actions' }, actionButton('Retry now', 'Retrying…', retryRevoke, 'primary')));
   });
 }

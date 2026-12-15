@@ -55,7 +55,7 @@ def test_guest_review_has_the_snapshot_shape_and_no_cli():
         steps = []
         snap, facts = await go(comp, steps=steps)
         assert set(snap) == set(contracts.Snapshot.__annotations__)
-        assert facts == {"admin": False, "stopped": None}
+        assert facts == {"admin": False, "login": "not_admin", "stopped": None}
         assert snap["role"] == "guest" and snap["missing"] == []
         assert snap["advisor_key"] == OWN_KEY.hex()
         assert snap["ours"] == {"freq_mhz": 910.525, "bw_khz": 62.5, "sf": 7, "cr": 5}
@@ -126,7 +126,38 @@ def test_no_login_reply_is_missing_and_treated_as_guest():
         snap, facts = await go(comp, role="admin")
         assert "login" in snap["missing"] and snap["role"] == "admin"   # the page's role
         assert facts["admin"] is False and fc.SEND_TXT not in mesh_codes(fake)
+        assert facts["login"] == "no_reply"
     run(t, admin=True)
+
+
+def test_login_fail_is_no_reply_not_a_refusal():
+    """A LOGIN_FAIL is openHop misreading some other reply: never a "not admin"."""
+    async def t(fake, rep, comp):
+        called = []
+
+        async def on_not_admin():
+            called.append(1)
+
+        snap, facts = await collect(comp, pubkey=T, name="Hilltop", window_s=60,
+                                    page_role="guest", progress=lambda s, p: None,
+                                    cancel=asyncio.Event(), on_not_admin=on_not_admin)
+        assert facts["login"] == "no_reply" and "login" in snap["missing"]
+        assert called == [] and T in comp.unanswered_at
+    run(t, guest_ok=False, spurious_login_fail=True)
+
+
+def test_not_admin_is_reported_right_after_the_login():
+    async def t(fake, rep, comp):
+        seen = []
+
+        async def on_not_admin():
+            seen.append(len(fake.mesh_frames()))
+
+        snap, facts = await collect(comp, pubkey=T, name="Hilltop", window_s=60,
+                                    page_role="guest", progress=lambda s, p: None,
+                                    cancel=asyncio.Event(), on_not_admin=on_not_admin)
+        assert facts["login"] == "not_admin" and seen == [1]
+    run(t)
 
 
 def test_each_step_is_independent():
@@ -176,7 +207,7 @@ def test_cancel_during_sampling_ends_early():
 def test_budget_exceeded_ends_the_session_with_what_we_have():
     async def t(fake, rep, comp):
         snap, facts = await go(comp, role="admin")
-        assert facts == {"admin": True, "stopped": "budget"}
+        assert facts == {"admin": True, "login": "admin", "stopped": "budget"}
         assert len(fake.mesh_frames()) == 8
         assert snap["neighbours"] is not None
         assert "settings" in snap["missing"] and "samples" in snap["missing"]

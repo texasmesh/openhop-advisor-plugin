@@ -126,14 +126,7 @@ async function verifyBind(port) {
 }
 
 // ---------------------------------------------------------------- actions
-/* A17: while Advisor may still be an admin somewhere, changing its key strands that access. */
-async function ledgerSecondConfirm(verb) {
-  const names = ledgerPending().map((e) => str(e.name, 32) || hex64(e.pubkey).slice(0, 8));
-  if (!names.length) return true;
-  return confirmDialog({ title: 'Advisor may still be an admin on ' + names.join(', '), danger: true, confirm: verb + ' anyway',
-    body: ['Advisor removes its own admin access with its current key. After you ' + verb.toLowerCase() + ', it can’t do that any more, and you’d have to run the setperm command from the banner on each repeater yourself.',
-      'Try “Retry now” in the banner first.'] });
-}
+const ledgerNames = (list) => list.map((e) => str(e.name, 32) || hex64(e.pubkey).slice(0, 8));
 async function compAction(label, fn) {
   if (S.ident.busy) return;
   S.ident.busy = label; drawCompanion();
@@ -156,7 +149,6 @@ async function doRotate() {
   if (!old) return;
   if (!(await confirmDialog({ title: 'Give Advisor a new key?', confirm: 'Rotate key', danger: true,
     body: 'Advisor moves to a new companion with a new key, and the old one is deleted. Repeaters that gave the old key access keep that entry until you remove it with setperm.' }))) return;
-  if (!(await ledgerSecondConfirm('Rotate key'))) return;
   await loadIdentities();
   const made = await createCompanion(old.name);
   if (made.later) { toast('The new companion needs an openHop restart before it works. Advisor stays on the old one; remove ' + made.name + ' or restart openHop and rotate again.', true); return; }
@@ -171,7 +163,6 @@ async function doRemove() {
   if (!old) return;
   if (!(await confirmDialog({ title: 'Remove Advisor’s companion ' + str(old.name, 64) + '?', confirm: 'Remove companion', danger: true,
     body: 'Its key is deleted for good and Advisor can’t review until you connect again. Saved reviews are kept.' }))) return;
-  if (!(await ledgerSecondConfirm('Remove'))) return;
   await saveOwn((c) => { c.companion = { name: '', host: LOOPBACK, port: 0 }; });
   const res = await removeAndRecord(old.name, compPort(old));
   toast(res.ok ? 'Removed ' + str(old.name, 64) + (res.later ? '. openHop frees its port when it restarts.' : '.') : 'Remove failed: ' + res.error, !res.ok);
@@ -194,9 +185,9 @@ function compButton(text, fn, cls, extraDisabled) {
 function drawCompanion() {
   const box = els.companion;
   if (!box) return;
-  const state = compState(), ours = ourCompanion(), setup = readSetup(S.cfg), ledger = ledgerPending();
+  const state = compState(), ours = ourCompanion(), setup = readSetup(S.cfg), ledger = ledgerWarn();
   const rc = rtObj('companion'), busyReview = reviewActive();
-  const sig = [state, S.ident.busy, S.ident.error, S.cfgError, ours, compCfg(), setup, ledger.map((e) => e.pubkey), rc.state, rc.error, advisorKey(), busyReview];
+  const sig = [state, S.ident.busy, S.ident.error, S.cfgError, ours, compCfg(), setup, ledger.map((e) => [e.pubkey, e.name]), rc.state, rc.error, advisorKey(), busyReview];
   paint(box, sig, () => {
     let main;
     if (state === 'loading') main = h('p', { class: 'muted', role: 'status', text: 'Checking openHop’s companions…' });
@@ -228,13 +219,13 @@ function drawCompanion() {
           ['Advisor’s key', key ? keyWithCopy(key, 'Advisor’s public key') : 'not reported'],
         ]),
         ledger.length ? note('warn', 'Advisor may still be an admin on ' + plural(ledger.length, 'repeater', 'repeaters'),
-          'Rotating the key or removing the companion now means Advisor can’t remove that access itself. Use “Retry now” in the banner first.') : null,
+          'Remove Advisor’s admin access from ' + ledgerNames(ledger).join(', ') + ' first (see the banner). Rotating or removing now would leave the old key as an admin with nothing tracking it.') : null,
         h('div', { class: 'setting' },
           h('div', {}, h('h3', { class: 'setting-title', text: 'Rotate key' }), h('p', { class: 'hint', text: 'Gives Advisor a new identity on the mesh. The old companion is deleted.' })),
-          compButton('Rotate key', doRotate, '', busyReview)),
+          compButton('Rotate key', doRotate, '', busyReview || ledger.length > 0)),
         h('div', { class: 'setting danger-zone' },
           h('div', {}, h('h3', { class: 'setting-title', text: 'Remove the companion' }), h('p', { class: 'hint', text: 'Deletes Advisor’s key for good. Connect makes a new one. Saved reviews are kept.' })),
-          compButton('Remove', doRemove, 'danger', busyReview)),
+          compButton('Remove', doRemove, 'danger', busyReview || ledger.length > 0)),
         busyReview ? h('p', { class: 'hint', text: 'Rotate and Remove are available when the review in progress ends.' }) : null,
       ];
     }

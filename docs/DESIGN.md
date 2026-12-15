@@ -347,3 +347,48 @@ Accepted risks: password crosses browser → openHop over the same HTTP as the o
 openhop_core holds it in memory until the login reply; all plugin pages share one origin and
 JWT; a live admin review can be hijacked by a local process for its duration (bounded by A1,
 A12). openHop's own key exposure is a platform issue (not contributed upstream).
+
+---
+
+## Revision 2: security review fixes (these override Revision 1 where they differ)
+
+Verified facts behind them: a MeshCore repeater (repeater-v1.19.0, `MyMesh.cpp:103-125, 722`)
+sends **nothing** for a refused login (blank password from a key not in the ACL, guest password
+set); a key in the ACL gets its saved permissions back on a blank login; with no guest
+password, an unknown key gets guest. openHop turns any RESPONSE from the target that arrives
+while a login is pending into the login's answer: a LOGIN_FAIL, or a non-admin LOGIN_SUCCESS.
+
+- **R1 Login outcomes.** `login_blank` returns `admin` (admin code 1 or ACL role 3),
+  `not_admin` or `no_reply`. A LOGIN_FAIL is `no_reply`: never a negative proof. The companion
+  records every mesh request that ends without its answer (`last_unanswered_at`, and per
+  target), including cancelled and cut-off ones.
+- **R2 Confirm rule.** An entry is cleared only by a blank login from the entry's own key
+  that answers `not_admin`, sent when no request to that repeater went unanswered in the
+  previous 45 s (`CONFIRM_QUIET_S`; any session, service start counts), and at least 10 s
+  after a setperm (`CONFIRM_DELAY_S`; the firmware writes the ACL 5 s later). If the wait
+  can't happen (stop, review cancel), nothing is sent and nothing is cleared. `admin` →
+  `still_admin`; `no_reply` → `unconfirmed`.
+- **R3 Ledger entries carry the key** (`advisor_key`, `status`, `last_try`, `next_try`,
+  `tries`); `clear` can compare-and-clear on `since`. At most 10 entries, never evicted. An
+  unreadable ledger fails closed: left untouched, `prepare` / `review` refused.
+- **R4 Same key only.** An entry whose key isn't the companion's current one gets no login at
+  all (`key_changed`); legacy entries without a key count as `key_changed`, and a repeater
+  tracked for another key can't be prepared again until the operator resolves it.
+- **R5 Track before every login.** `prepare` always adds the entry, whatever `admin` says.
+  A guest review's own first login may clear it at once when R2's quiet condition holds;
+  otherwise the end of the review runs the check (and setperm only if still admin).
+- **R6 Races.** A retry re-checks "recently prepared / under review" after taking the
+  companion lock, skips an entry re-armed while it waited, and clears with compare-and-clear.
+- **R7 Retry budget.** Per-entry backoff 60 s ×4, capped at 6 h (`revoke_retry` ignores it,
+  still once per 60 s); at most 20 retry mesh requests per hour overall, with a problem shown
+  when exhausted; due entries are retried every 30 s when the companion is free. The
+  pre-review retry can't skip the target's revoke, whatever it raises.
+- **R8 Dismiss** is refused while the repeater is under review or prepared in the last 10 min.
+- **R9 Mailbox retention.** `report` / `history` results expire after 120 s, are never written
+  to mailbox.json, and are purged by `forget` / `forget_all`; any result is capped at 256 KiB.
+- **R10 Shutdown.** A revoke interrupted by shutdown is left to the ledger retry at next start.
+
+Residual risks: the quiet window assumes a late
+reply arrives within 45 s of its request being given up; mesh-level duplicate replies are
+assumed suppressed by the mesh's packet dedup; logins the page makes through openHop's REST
+API outside prepare → review are not tracked.

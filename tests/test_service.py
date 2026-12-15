@@ -43,6 +43,9 @@ class Clock:
 def fast(monkeypatch):
     monkeypatch.setattr(C, "REPLY_TIMEOUT_S", 0.2)
     monkeypatch.setattr(C, "LEDGER_START_DELAY_S", 0.0)
+    # The quiet wait and the setperm delay have their own tests; elsewhere they'd only slow.
+    monkeypatch.setattr(C, "CONFIRM_QUIET_S", 0.0)
+    monkeypatch.setattr(C, "CONFIRM_DELAY_S", 0.0)
     monkeypatch.setattr(AdvisorCompanion, "LOGIN_GRACE_S", 0.05)
     monkeypatch.setattr(collect_mod, "SAMPLE_SPACING_SCALE", 0.2 / 300)
 
@@ -287,14 +290,17 @@ GOOD_ARGS = {
 def test_a15_every_action_has_a_strict_arg_set(openhop, action):
     service = make(openhop)
     args = {**GOOD_ARGS[action], "extra": 1}
-    assert service.handle_command({"id": cmd_id(suffix="x"), "action": action,
-                                   "args": args}) == {"ok": False,
-                                                      "error": "unknown args: extra"}
+
+    def plain(result):          # report / history results also carry their expiry
+        return {k: v for k, v in result.items() if k != "expires_at"}
+    assert plain(service.handle_command({"id": cmd_id(suffix="x"), "action": action,
+                                         "args": args})) == {"ok": False,
+                                                             "error": "unknown args: extra"}
     for key in GOOD_ARGS[action]:
         args = {k: v for k, v in GOOD_ARGS[action].items() if k != key}
         result = service.handle_command({"id": cmd_id(suffix="m" + key.replace("_", "")),
                                          "action": action, "args": args})
-        assert result == {"ok": False, "error": "missing args: " + key}
+        assert plain(result) == {"ok": False, "error": "missing args: " + key}
 
 
 @pytest.mark.parametrize("action, args, error", [
@@ -402,8 +408,9 @@ def test_a1_ledger_kept_with_an_error_when_still_admin(openhop):
         r = await wait_review(service)
         assert r["state"] == "done" and last_two_mesh(fake) == REVOKED
         pending = Ledger(openhop.data / "revoke.json").pending()
-        assert [(e["pubkey"], e["last_error"]) for e in pending] == [
-            (T, "still admin after setperm")]
+        assert [(e["pubkey"], e["status"], e["last_error"]) for e in pending] == [
+            (T, "still_admin", service_mod.STILL_ADMIN_ERROR)]
+        assert runtime(openhop)["ledger"]["pending"][0]["status"] == "still_admin"
     with_fake(t, openhop, admin=True, setperm_works=False)
 
 
@@ -420,7 +427,8 @@ def test_a1_no_reply_to_the_confirming_login_keeps_the_ledger(openhop):
         await wait_review(service)
         assert last_two_mesh(fake) == REVOKED
         [entry] = Ledger(openhop.data / "revoke.json").pending()
-        assert entry["last_error"].startswith("no reply")
+        assert (entry["status"], entry["last_error"]) == ("unconfirmed",
+                                                          service_mod.NO_REPLY_ERROR)
     with_fake(t, openhop, admin=True)
 
 
@@ -475,7 +483,8 @@ def test_a12_budget_exceeded_mid_review_still_revokes(openhop, monkeypatch):
         snap = json.loads(service.store._db.execute(
             "SELECT snapshot_json FROM reviews").fetchone()[0])
         assert {"settings", "samples"} <= set(snap["missing"])
-        assert len(fake.mesh_frames()) == 10
+        # 10 - REVOKE_RESERVE for the session, then setperm and the confirming login
+        assert len(fake.mesh_frames()) == 10 - C.REVOKE_RESERVE + 2
         assert last_two_mesh(fake) == REVOKED
         assert Ledger(openhop.data / "revoke.json").pending() == []
     with_fake(t, openhop, admin=True)
@@ -509,7 +518,7 @@ def test_a4_hijack_fails_the_review_and_keeps_the_ledger(openhop):
 
 
 def test_a2_restart_with_a_pending_entry_retries_it(openhop):
-    Ledger(openhop.data / "revoke.json").add(T, "Hilltop")
+    Ledger(openhop.data / "revoke.json").add(T, "Hilltop", OWN)
 
     async def t(service, fake, rep):
         task = asyncio.create_task(service.run())
@@ -526,23 +535,24 @@ def test_a2_restart_with_a_pending_entry_retries_it(openhop):
 
 
 def test_a2_retry_clears_without_setperm_when_not_admin(openhop):
-    Ledger(openhop.data / "revoke.json").add(T, "Hilltop")
+    Ledger(openhop.data / "revoke.json").add(T, "Hilltop", OWN)
 
     async def t(service, fake, rep):
         await service.retry_ledger(set())
         assert [p[0] for p in fake.mesh_frames()] == [fc.LOGIN]
         assert Ledger(openhop.data / "revoke.json").pending() == []
-    with_fake(t, openhop, guest_ok=False)
+    with_fake(t, openhop, guest_ok=True)     # no guest password: a blank login answers guest
 
 
 def test_a2_retry_keeps_an_unreachable_repeater(openhop):
-    Ledger(openhop.data / "revoke.json").add(T, "Hilltop")
+    Ledger(openhop.data / "revoke.json").add(T, "Hilltop", OWN)
 
     async def t(service, fake, rep):
         rep.silent.add(fc.LOGIN)
         await service.retry_ledger(set())
         [entry] = Ledger(openhop.data / "revoke.json").pending()
-        assert entry["last_error"].startswith("no reply")
+        assert (entry["status"], entry["tries"]) == ("unconfirmed", 1)
+        assert entry["last_error"] == service_mod.NO_REPLY_ERROR
     with_fake(t, openhop, admin=True)
 
 
@@ -557,7 +567,7 @@ def test_a2_retry_skips_a_recently_prepared_repeater(openhop):
 
 def test_a2_review_retries_other_pending_entries_first(openhop):
     other = fc.OTHER.hex()
-    Ledger(openhop.data / "revoke.json").add(other, "Elsewhere")
+    Ledger(openhop.data / "revoke.json").add(other, "Elsewhere", OWN)
 
     async def t(service, fake, rep):
         await review(service)
@@ -566,12 +576,12 @@ def test_a2_review_retries_other_pending_entries_first(openhop):
         assert first[0] == fc.LOGIN and first[1:33] == fc.OTHER
         assert rest[0][0] == fc.LOGIN and rest[0][1:33] == TARGET   # then the review itself
         [entry] = Ledger(openhop.data / "revoke.json").pending()
-        assert entry["pubkey"] == other and entry["last_error"].startswith("no reply")
+        assert entry["pubkey"] == other and entry["status"] == "unconfirmed"
     with_fake(t, openhop)
 
 
 def test_revoke_retry_command_returns_pending_and_throttles(openhop):
-    Ledger(openhop.data / "revoke.json").add(T, "Hilltop")
+    Ledger(openhop.data / "revoke.json").add(T, "Hilltop", OWN)
 
     async def t(service, fake, rep):
         rep.silent.add(fc.LOGIN)
@@ -654,7 +664,8 @@ def test_forget_and_forget_all(openhop):
         assert (await ok(service, "history", {"pubkey": T})) == {"reviews": []}
         assert (await ok(service, "forget_all")) == {"forgotten": 0}
         result = await cmd(service, "report", {"review_id": "r-1797030900000-abc123"})
-        assert result == {"ok": False, "error": "No saved report with that id."}
+        assert result == {"ok": False, "error": "No saved report with that id.",
+                          "expires_at": NOW + C.RESULT_TTL_S}
     with_fake(t, openhop)
 
 
@@ -754,7 +765,7 @@ def test_heartbeat_continues_while_the_manager_hangs(openhop, monkeypatch):
 
 
 def test_ledger_dismiss_clears_an_entry_the_operator_removed_by_hand(openhop):
-    Ledger(openhop.data / "revoke.json").add(T, "Hilltop")
+    Ledger(openhop.data / "revoke.json").add(T, "Hilltop", OWN)
 
     async def t(service, fake, rep):
         result = await ok(service, "ledger_dismiss", {"pubkey": T})
@@ -764,3 +775,394 @@ def test_ledger_dismiss_clears_an_entry_the_operator_removed_by_hand(openhop):
         bad = await cmd(service, "ledger_dismiss", {"pubkey": "zz"})
         assert bad["ok"] is False
     with_fake(t, openhop)
+
+
+# --------------------------------------------------------------------------------------
+# Revision 2: security review fixes (ledger confirmation, tracking, races, budgets)
+# --------------------------------------------------------------------------------------
+
+def ledger(openhop) -> list[dict]:
+    return Ledger(openhop.data / "revoke.json").pending()
+
+
+def mesh_kinds(fake):
+    return [p[0] for p in fake.mesh_frames()]
+
+
+def test_r2_login_fail_never_clears_on_a_retry(openhop):
+    Ledger(openhop.data / "revoke.json").add(T, "Hilltop", OWN)
+
+    async def t(service, fake, rep):
+        await service.retry_ledger(set())
+        assert mesh_kinds(fake) == [fc.LOGIN]
+        [entry] = ledger(openhop)
+        assert (entry["status"], entry["last_error"]) == ("unconfirmed",
+                                                          service_mod.NO_REPLY_ERROR)
+    with_fake(t, openhop, guest_ok=False, spurious_login_fail=True)
+
+
+def test_r2_login_fail_never_clears_after_setperm(openhop):
+    async def t(service, fake, rep):
+        await review(service, admin=True)
+        await wait_review(service)
+        assert last_two_mesh(fake) == REVOKED
+        [entry] = ledger(openhop)
+        assert entry["status"] == "unconfirmed"
+    with_fake(t, openhop, admin=True, guest_ok=False, spurious_login_fail=True)
+
+
+def test_r2_silent_repeater_with_a_guest_password_is_unconfirmed_and_kept(openhop):
+    async def t(service, fake, rep):
+        await review(service, admin=True)
+        await wait_review(service)
+        assert last_two_mesh(fake) == REVOKED and rep.admin is False   # setperm did work
+        [entry] = ledger(openhop)
+        assert (entry["status"], entry["last_error"]) == ("unconfirmed",
+                                                          service_mod.NO_REPLY_ERROR)
+        assert entry["advisor_key"] == OWN and entry["tries"] == 1
+        assert entry["next_try"] == NOW + C.RETRY_BACKOFF_FIRST_S
+        assert runtime(openhop)["ledger"]["pending"] == [entry]
+    with_fake(t, openhop, admin=True, guest_ok=False)
+
+
+def test_r2_confirm_waits_after_setperm(openhop, monkeypatch):
+    monkeypatch.setattr(C, "CONFIRM_DELAY_S", 0.4)
+
+    async def t(service, fake, rep):
+        await review(service, admin=True)
+        await wait_review(service)
+        assert last_two_mesh(fake) == REVOKED
+        stamps = [at for p, at in zip(fake.received, fake.received_at) if p[0] in fc.MESH]
+        assert stamps[-1] - stamps[-2] >= 0.4
+        assert ledger(openhop) == []            # guest-blank repeater: confirmed, cleared
+    with_fake(t, openhop, admin=True, guest_ok=True)
+
+
+def _misread_review(openhop, monkeypatch, quiet_s):
+    """An admin review whose status replies all come late (after the client gave up);
+    setperm doesn't take. The late reply to the last status lands while the confirming
+    login would be pending, and openHop would read it as "logged in, not admin"."""
+    monkeypatch.setattr(C, "CONFIRM_QUIET_S", quiet_s)
+    out = {}
+
+    async def t(service, fake, rep):
+        fake.timeout_ms = 600                   # the login waits long enough for its answer
+        await review(service, admin=True)
+        await wait_review(service, timeout=30)
+        assert last_two_mesh(fake) == REVOKED
+        out.update(misparsed=rep.misparsed, pending=ledger(openhop))
+    with_fake(t, openhop, admin=True, setperm_works=False, late_status_s=0.5,
+              login_delay_s=0.4)
+    return out
+
+
+def test_r2_a_late_status_reply_during_the_confirm_does_not_clear(openhop, monkeypatch):
+    out = _misread_review(openhop, monkeypatch, quiet_s=0.8)
+    assert out["misparsed"] == 0                # the confirm waited the late reply out
+    [entry] = out["pending"]
+    assert entry["status"] == "still_admin"
+
+
+def test_r2_the_misread_is_real_without_the_quiet_wait(openhop, monkeypatch):
+    """Control for the test above: the fake does reproduce openHop's misread, and without
+    CONFIRM_QUIET_S it would clear an entry whose key is still admin."""
+    out = _misread_review(openhop, monkeypatch, quiet_s=0.0)
+    assert out["misparsed"] >= 1 and out["pending"] == []
+
+
+def test_r2_key_rotated_marks_key_changed_and_sends_no_login(openhop):
+    old = "77" * 32
+    Ledger(openhop.data / "revoke.json").add(T, "Hilltop", old)
+    # plus an entry from before Revision 2 (no key)
+    doc = json.loads((openhop.data / "revoke.json").read_text())
+    doc["pending"].append({"pubkey": fc.OTHER.hex(), "name": "Old", "since": NOW - 5})
+    (openhop.data / "revoke.json").write_text(json.dumps(doc))
+
+    async def t(service, fake, rep):
+        service.advisor_key = None              # not known yet: the session's SELF_INFO says
+        await ok(service, "revoke_retry")
+        await service.drain()
+        assert fake.mesh_frames() == []
+        entries = {e["pubkey"]: e for e in ledger(openhop)}
+        for pk in (T, fc.OTHER.hex()):
+            assert entries[pk]["status"] == "key_changed"
+            assert entries[pk]["last_error"] == service_mod.KEY_CHANGED_ERROR
+        assert entries[T]["advisor_key"] == old
+        # and a new review of that repeater is refused until the old key is dealt with
+        result = await cmd(service, "prepare", {"pubkey": T, "name": "Hilltop", "admin": False})
+        assert result["ok"] is False and "older Advisor key" in result["error"]
+    with_fake(t, openhop, admin=True)
+
+
+def test_r2_prepare_without_admin_still_tracks_and_a_guest_review_clears_it(openhop):
+    async def t(service, fake, rep):
+        await ok(service, "prepare", {"pubkey": T, "name": "Hilltop", "admin": False})
+        [entry] = ledger(openhop)
+        assert (entry["pubkey"], entry["advisor_key"], entry["status"]) == (T, OWN, "pending")
+        await ok(service, "review", {"pubkey": T, "window_s": 60, "role": "guest",
+                                     "fw_level": 1})
+        while service.review.get("step") not in ("owner", "telemetry", "neighbours",
+                                                 "status", "samples", "analyse", None):
+            await asyncio.sleep(0.005)
+        r = await wait_review(service)
+        assert r["state"] == "done" and ledger(openhop) == []
+        assert fc.SEND_TXT not in mesh_kinds(fake)          # cleared by the start login
+        assert mesh_kinds(fake).count(fc.LOGIN) == 1
+    with_fake(t, openhop)
+
+
+def test_r2_untrustworthy_start_login_is_checked_again_at_the_end(openhop, monkeypatch):
+    monkeypatch.setattr(C, "CONFIRM_QUIET_S", 0.3)
+
+    async def t(service, fake, rep):
+        await ok(service, "prepare", {"pubkey": T, "name": "Hilltop", "admin": False})
+        service._unanswered[T] = time.monotonic()   # an earlier request may still answer
+        await ok(service, "review", {"pubkey": T, "window_s": 60, "role": "guest",
+                                     "fw_level": 1})
+        await wait_review(service)
+        kinds = mesh_kinds(fake)
+        assert kinds[0] == fc.LOGIN and kinds[-1] == fc.LOGIN and fc.SEND_TXT not in kinds
+        assert ledger(openhop) == []            # the quiet check at the end cleared it
+    with_fake(t, openhop)
+
+
+def test_r2_admin_login_without_a_review_is_kept_until_a_retry(openhop):
+    clock = Clock()
+
+    async def t(service, fake, rep):
+        await ok(service, "prepare", {"pubkey": T, "name": "Hilltop", "admin": False})
+        rep.admin = True                        # the page logged in with the admin password
+        await service.retry_ledger(set())       # ... and never sent `review`
+        assert fake.mesh_frames() == []         # just prepared: not touched
+        assert [e["pubkey"] for e in ledger(openhop)] == [T]
+        clock.now += contracts.PREPARE_VALID_S + 1
+        await service.retry_ledger(set())
+        assert mesh_kinds(fake) == [fc.LOGIN, fc.SEND_TXT, fc.LOGIN]
+        assert rep.admin is False and ledger(openhop) == []
+    with_fake(t, openhop, clock=clock)
+
+
+def test_r2_admin_login_without_a_review_and_a_guest_password_stays(openhop):
+    clock = Clock()
+
+    async def t(service, fake, rep):
+        await ok(service, "prepare", {"pubkey": T, "name": "Hilltop", "admin": False})
+        rep.admin = True
+        clock.now += contracts.PREPARE_VALID_S + 1
+        await service.retry_ledger(set())
+        assert mesh_kinds(fake) == [fc.LOGIN, fc.SEND_TXT, fc.LOGIN]
+        [entry] = ledger(openhop)
+        assert entry["status"] == "unconfirmed"
+    with_fake(t, openhop, clock=clock, guest_ok=False)
+
+
+def test_r2_retry_waiting_on_the_lock_while_prepare_readds_leaves_the_entry(openhop):
+    Ledger(openhop.data / "revoke.json").add(T, "Hilltop", OWN)
+
+    async def t(service, fake, rep):
+        await service._companion_lock.acquire()     # something else holds the companion
+        prep = asyncio.ensure_future(cmd(service, "prepare",
+                                         {"pubkey": T, "name": "Hilltop", "admin": False}))
+        await asyncio.sleep(0.05)                   # prepare queues on the lock first
+        retry = asyncio.ensure_future(service.retry_ledger(set()))
+        await asyncio.sleep(0.05)                   # the retry checked T was due, and waits
+        rep.admin = True                            # the page will log in as admin
+        service._companion_lock.release()
+        assert (await prep)["ok"] is True
+        await retry
+        assert fake.mesh_frames() == []             # never checked behind prepare's back
+        [entry] = ledger(openhop)
+        assert entry["pubkey"] == T and entry["status"] == "pending"
+    with_fake(t, openhop)
+
+
+def test_r2_ledger_cap_refuses_prepare(openhop):
+    led = Ledger(openhop.data / "revoke.json")
+    others = ["%064x" % (i + 1) for i in range(C.LEDGER_MAX)]
+    for pk in others:
+        led.add(pk, "x", OWN)
+
+    async def t(service, fake, rep):
+        result = await cmd(service, "prepare", {"pubkey": T, "name": "Hilltop", "admin": False})
+        assert result["ok"] is False and "already tracking 10" in result["error"]
+        assert [e["pubkey"] for e in ledger(openhop)] == others
+        assert T not in service._prepared
+        result = await cmd(service, "review", {"pubkey": T, "window_s": 60, "role": "guest",
+                                               "fw_level": None})
+        assert result["ok"] is False and fake.mesh_frames() == []
+    with_fake(t, openhop)
+
+
+def test_r2_corrupt_ledger_fails_closed(openhop):
+    path = openhop.data / "revoke.json"
+    path.write_text("{oops")
+
+    async def t(service, fake, rep):
+        assert service_mod.LEDGER_FAULT in runtime(openhop)["problems"]
+        result = await cmd(service, "prepare", {"pubkey": T, "name": "Hilltop", "admin": True})
+        assert result["ok"] is False and "revoke.json" in result["error"]
+        service._prepared[T] = (NOW, "Hilltop")     # even if it had been prepared before
+        result = await cmd(service, "review", {"pubkey": T, "window_s": 60, "role": "guest",
+                                               "fw_level": None})
+        assert result["ok"] is False and "revoke.json" in result["error"]
+        await service.retry_ledger(set(), force=True)
+        assert fake.mesh_frames() == []
+        assert path.read_text() == "{oops"
+        assert sorted(f.name for f in openhop.data.iterdir() if "revoke" in f.name) == [
+            "revoke.json"]
+    with_fake(t, openhop)
+
+
+def test_r2_retry_backoff(openhop):
+    Ledger(openhop.data / "revoke.json").add(T, "Hilltop", OWN)
+    clock = Clock()
+
+    async def t(service, fake, rep):
+        rep.silent.add(fc.LOGIN)
+        await service.retry_ledger(set())
+        assert len(fake.mesh_frames()) == 1
+        [e] = ledger(openhop)
+        assert (e["tries"], e["last_try"], e["next_try"]) == (1, NOW, NOW + 60)
+        clock.now += 59
+        await service.retry_ledger(set())       # not due yet
+        assert len(fake.mesh_frames()) == 1
+        clock.now += 2
+        await service.retry_ledger(set())
+        [e] = ledger(openhop)
+        assert len(fake.mesh_frames()) == 2 and e["tries"] == 2
+        assert e["next_try"] == clock.now + 240
+        clock.now += 61                         # revoke_retry ignores the backoff
+        await ok(service, "revoke_retry")
+        await service.drain()
+        assert len(fake.mesh_frames()) == 3 and ledger(openhop)[0]["tries"] == 3
+        assert ledger(openhop)[0]["next_try"] == clock.now + 960
+        for _ in range(10):
+            await service._record_check(T, "no_reply", ledger(openhop)[0])
+        e = ledger(openhop)[0]
+        assert e["next_try"] == clock.now + C.RETRY_BACKOFF_MAX_S
+    with_fake(t, openhop, clock=clock)
+
+
+def test_r2_hourly_retry_budget(openhop, monkeypatch):
+    monkeypatch.setattr(C, "RETRY_MESH_PER_HOUR", 4)
+    led = Ledger(openhop.data / "revoke.json")
+    keys = ["%064x" % (i + 1) for i in range(4)]
+    for pk in keys:
+        led.add(pk, "x", OWN)
+    clock = Clock()
+
+    async def t(service, fake, rep):
+        await service.retry_ledger(set(), force=True)
+        # each check is one (unanswered) login; an entry starts only with 3 requests left
+        assert mesh_kinds(fake) == [fc.LOGIN, fc.LOGIN]
+        problems = runtime(openhop)["problems"]
+        assert any("paused its access checks" in p for p in problems)
+        assert json.loads((openhop.data / "state.json").read_text())["retry_mesh"] == [NOW] * 2
+        await service.retry_ledger(set(), force=True)
+        assert len(fake.mesh_frames()) == 2
+        clock.now += 3601                       # an hour later the budget is back
+        await service.retry_ledger(set(), force=True)
+        assert len(fake.mesh_frames()) == 4
+    with_fake(t, openhop, clock=clock)
+
+
+def test_r2_dismiss_refused_for_a_just_prepared_repeater(openhop):
+    clock = Clock()
+
+    async def t(service, fake, rep):
+        await ok(service, "prepare", {"pubkey": T, "name": "Hilltop", "admin": False})
+        result = await cmd(service, "ledger_dismiss", {"pubkey": T})
+        assert result["ok"] is False and "just made ready" in result["error"]
+        assert [e["pubkey"] for e in ledger(openhop)] == [T]
+        clock.now += contracts.PREPARE_VALID_S + 1
+        assert (await ok(service, "ledger_dismiss", {"pubkey": T})) == {"pending": []}
+        assert fake.mesh_frames() == []
+    with_fake(t, openhop, clock=clock)
+
+
+def test_r2_report_and_history_results_expire_and_are_never_persisted(openhop):
+    clock = Clock()
+
+    async def t(service, fake, rep):
+        rid = await review(service)
+        await wait_review(service)
+        hist = await cmd(service, "history", {"pubkey": T})
+        rep_ = await cmd(service, "report", {"review_id": rid})
+        assert rep_["result"]["report"]["review_id"] == rid
+        assert rep_["expires_at"] == NOW + C.RESULT_TTL_S and hist["ok"]
+        ids = [c for c, r in service.results.items() if "expires_at" in r]
+        assert len(ids) == 2
+        rt = runtime(openhop)["mailbox"]["results"]
+        assert all(c in rt for c in ids)
+        saved = json.loads((openhop.data / "mailbox.json").read_text())["results"]
+        assert not set(ids) & set(saved)
+        assert not any({"report", "reviews"} & set(r.get("result") or {})
+                       for r in saved.values())
+        clock.now += C.RESULT_TTL_S
+        service.write_runtime()
+        assert not any(c in runtime(openhop)["mailbox"]["results"] for c in ids)
+        # forget purges what is still there before it expires
+        await cmd(service, "report", {"review_id": rid})
+        await cmd(service, "history", {"pubkey": T})
+        assert sum("expires_at" in r for r in service.results.values()) == 2
+        await ok(service, "forget", {"pubkey": T})
+        assert not any(T in json.dumps(r) for r in runtime(openhop)["mailbox"]["results"]
+                       .values())
+        assert sum("expires_at" in r for r in service.results.values()) == 0
+    with_fake(t, openhop, clock=clock)
+
+
+def test_r2_forget_all_purges_every_report_and_history_result(openhop):
+    async def t(service, fake, rep):
+        rid = await review(service)
+        await wait_review(service)
+        await cmd(service, "report", {"review_id": rid})
+        await cmd(service, "history", {"pubkey": fc.OTHER.hex()})
+        await ok(service, "forget_all")
+        assert not any("expires_at" in r for r in runtime(openhop)["mailbox"]["results"]
+                       .values())
+    with_fake(t, openhop)
+
+
+def test_r2_oversized_result_is_an_error(openhop, monkeypatch):
+    service = make(openhop)
+    monkeypatch.setattr(C, "REPORT_MAX_BYTES", 40)
+    out = service._record("c-1797030900000-big", {"ok": True, "result": {"x": "y" * 100}})
+    assert out == {"ok": False, "error": service_mod.TOO_LARGE}
+
+
+def test_r2_old_mailbox_review_results_are_dropped_on_load(openhop):
+    (openhop.data / "mailbox.json").write_text(json.dumps({
+        "processed": ["c-1797030900000-a", "c-1797030900000-b"],
+        "results": {"c-1797030900000-a": {"ok": True, "result": {"report": {"x": 1}}},
+                    "c-1797030900000-b": {"ok": True, "result": {"pong": True}}}}))
+    service = make(openhop)
+    assert list(service.results) == ["c-1797030900000-b"]
+
+
+def test_r2_pre_review_retry_failure_still_revokes_the_target(openhop, monkeypatch):
+    async def boom(*a, **kw):
+        raise RuntimeError("injected")
+
+    async def t(service, fake, rep):
+        monkeypatch.setattr(service, "retry_ledger", boom)
+        await review(service, admin=True)
+        r = await wait_review(service)
+        assert r["state"] == "done"
+        assert last_two_mesh(fake) == REVOKED and ledger(openhop) == []
+    with_fake(t, openhop, admin=True)
+
+
+def test_r2_shutdown_during_the_quiet_wait_keeps_the_entry(openhop, monkeypatch):
+    monkeypatch.setattr(C, "CONFIRM_QUIET_S", 30.0)
+    Ledger(openhop.data / "revoke.json").add(T, "Hilltop", OWN)
+
+    async def t(service, fake, rep):
+        task = asyncio.ensure_future(service.retry_ledger(set()))
+        await asyncio.sleep(0.2)
+        service.stop()
+        await asyncio.wait_for(task, 3)
+        assert fake.mesh_frames() == []         # no login sent before the quiet time
+        [entry] = ledger(openhop)
+        assert entry["last_error"] == service_mod.DEFERRED_ERROR
+    with_fake(t, openhop, admin=True)

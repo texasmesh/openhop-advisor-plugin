@@ -5,16 +5,20 @@ the work: reviews, ledger retries and mailbox commands run as tasks, and the dat
 ledger file are touched from threads, so nothing ever delays the heartbeat. One companion
 connection at a time (``_companion_lock``): prepare, a review and a ledger retry never overlap.
 
-Security (docs/DESIGN.md Revision 1): after every review that had or may have had admin, the
-last mesh frames are ``setperm <own key> 0`` and a blank login that confirms it (A1), in a
-``finally`` that covers done, cancel and failure; a repeater stays in the revocation ledger
-until a blank login comes back non-admin or is refused (A2). Logs carry review ids, never
-keys, names or CLI text (A18). See docs/CONTRACT.md for every file shape.
+Security (docs/DESIGN.md Revisions 1 and 2): every repeater is on the revocation ledger before
+the page may log in to it (``prepare`` always adds it). After every review that had or may
+have had admin, the last mesh frames are ``setperm <own key> 0`` and a blank login that
+confirms it (A1), in a ``finally`` that covers done, cancel and failure. An entry is cleared
+only by a blank login from the same Advisor key that comes back "not admin" while no request
+to that repeater is still possibly in flight (``_check``); a LOGIN_FAIL or silence never
+clears it (A2). Logs carry review ids, never keys, names or CLI text (A18). See
+docs/CONTRACT.md for every file shape.
 """
 
 from __future__ import annotations
 
 import asyncio
+import functools
 import inspect
 import json
 import logging
@@ -38,7 +42,7 @@ from .companion import (
     Hijacked,
 )
 from .contracts import NAME_MAX, PUBKEY_RE, REVIEW_ID_RE, ROLES, WINDOWS_S
-from .ledger import Ledger, LedgerError
+from .ledger import KeyConflict, Ledger, LedgerError, LedgerFull
 from .manager import ManagerError, PluginManager, manager_socket
 from .rules import run_rules, start_here, summary
 from .store import Store
@@ -65,6 +69,25 @@ _ACTION_ARGS: dict[str, frozenset] = {
 HIJACKED = "another client took the companion"
 _ACTIVE = ("preparing", "running")
 _ID_CHARS = "abcdefghijklmnopqrstuvwxyz0123456789"
+
+# Results that carry review data: kept in runtime.json for C.RESULT_TTL_S, never in mailbox.json.
+_EPHEMERAL_ACTIONS = frozenset({"report", "history"})
+TOO_LARGE = "That result is too large to show."
+
+# Ledger statuses and the last_error shown with them (docs/CONTRACT.md).
+NO_REPLY_ERROR = ("No answer to the check. If this repeater has a guest password, Advisor"
+                  " can't confirm; remove it yourself.")
+KEY_CHANGED_ERROR = "Advisor's key changed since this review; remove the old key by hand"
+STILL_ADMIN_ERROR = "Still admin after setperm."
+DEFERRED_ERROR = ("Not checked yet: Advisor waits until no earlier request to this repeater"
+                  " can still be answered. It will try again.")
+UNREACHABLE_ERROR = "Couldn't use Advisor's companion for the check."
+LEDGER_FAULT = ("the revocation ledger (revoke.json) can't be used, so Advisor won't start"
+                " reviews until it is fixed; check the repeaters it lists before removing it")
+
+
+def _find(pending: list[dict], pubkey: str) -> Optional[dict]:
+    return next((e for e in pending if e["pubkey"] == pubkey), None)
 
 
 class Refused(Exception):
@@ -123,6 +146,7 @@ class Service:
         self.manager_info: dict[str, Any] = {
             "reachable": False, "error": None, "state": None, "checked_at": None}
         self.processed, self.results = self._load_mailbox()
+        self._ephemeral: dict[str, Optional[str]] = {}   # result id -> the pubkey it is about
 
         self._tasks: set[asyncio.Task] = set()
         self._companion_lock = asyncio.Lock()
@@ -135,11 +159,16 @@ class Service:
         self._window_s = 300
         self.review: dict[str, Any] = _idle_review()
         self._prepared: dict[str, tuple[float, str]] = {}   # pubkey -> (when, name)
+        # Unanswered mesh requests per target (monotonic), from every closed session. A
+        # previous run may have left requests in flight, so start counts as one for all.
+        self._unanswered: dict[str, float] = {}
+        self._started_mono = time.monotonic()
 
         state = self._load_state()
         self.advisor_key: Optional[str] = state["advisor_key"]
         self._review_starts: list[float] = state["review_starts"]
         self._last_start: dict[str, float] = state["last_start"]
+        self._retry_mesh: list[float] = state["retry_mesh"]   # ledger-retry mesh requests
 
         self.ledger = Ledger(str(self.data_dir / C.LEDGER_FILE))
         self._pending: list[dict] = []
@@ -162,13 +191,14 @@ class Service:
         """Run until stop(). Writes runtime.json once more on the way out."""
         self.reload_config()
         loops = [asyncio.create_task(coro) for coro in
-                 (self._config_loop(), self._heartbeat_loop(), self._manager_loop())]
-        self._retry_task = self._spawn(self._startup_retry())
+                 (self._config_loop(), self._heartbeat_loop(), self._manager_loop(),
+                  self._ledger_loop())]
         await self._stop.wait()
         for task in loops:
             task.cancel()
-        # Reviews and retries get a moment to unwind (a review's finally tries to revoke);
-        # whatever doesn't finish is abandoned: the ledger keeps the entry for next start.
+        # Reviews and retries get a moment to unwind (a review's finally tries to revoke, but
+        # doesn't wait for anything once stop() is set); whatever doesn't finish is abandoned:
+        # the ledger keeps the entry, and the retry at next start takes it up.
         work = list(self._tasks)
         for task in work:
             task.cancel()
@@ -336,27 +366,66 @@ class Service:
             outcome: Any = {"ok": False, "error": "expired"}
         else:
             outcome = self._run_action(cmd)
+        action = cmd.get("action")
+        args = cmd.get("args")
+        about = args.get("pubkey") if isinstance(args, dict) else None
+        about = about if isinstance(about, str) else None
         if inspect.iscoroutine(outcome):
             try:
-                self._spawn(self._finish(cmd["id"], cmd["action"], outcome))
+                self._spawn(self._finish(cmd["id"], action, outcome, about))
             except RuntimeError:  # no running loop: only possible outside the service
                 outcome.close()
                 outcome = {"ok": False, "error": "the service is not running"}
         # Remember the id before anything else can go wrong: at most once, never twice.
         self.processed = (self.processed + [cmd["id"]])[-C.MAILBOX_PROCESSED_KEPT:]
         if isinstance(outcome, dict):
-            self._record(cmd["id"], outcome)
-            return outcome
+            return self._record(cmd["id"], outcome, action=action, about=about)
         self._save_mailbox()
         return None
 
-    def _record(self, cid: str, result: dict[str, Any]) -> None:
+    def _record(self, cid: str, result: dict[str, Any], *, action: Any = None,
+                about: Optional[str] = None) -> dict[str, Any]:
+        """Keep one result. Over C.REPORT_MAX_BYTES it becomes an error. `report` and
+        `history` results (review data) expire after C.RESULT_TTL_S and never reach
+        mailbox.json."""
+        try:
+            size = len(json.dumps(result).encode("utf-8"))
+        except (TypeError, ValueError):
+            size = C.REPORT_MAX_BYTES + 1
+        if size > C.REPORT_MAX_BYTES:
+            result = {"ok": False, "error": TOO_LARGE}
+        if action in _EPHEMERAL_ACTIONS:
+            result = {**result, "expires_at": self._clock() + C.RESULT_TTL_S}
+            self._ephemeral[cid] = about
+        self.results.pop(cid, None)
         self.results[cid] = result
         while len(self.results) > C.MAILBOX_RESULTS_KEPT:
+            self._ephemeral.pop(next(iter(self.results)), None)
             del self.results[next(iter(self.results))]
         self._save_mailbox()
+        return result
 
-    async def _finish(self, cid: str, action: str, coro) -> None:
+    def _expire_results(self) -> None:
+        now = self._clock()
+        for cid in [c for c in self._ephemeral
+                    if not now < self.results.get(c, {}).get("expires_at", now)]:
+            self.results.pop(cid, None)
+            self._ephemeral.pop(cid, None)
+
+    def _purge_results(self, pubkey: Optional[str]) -> None:
+        """forget: drop results about that repeater; forget_all: every report/history one."""
+        for cid in list(self.results):
+            if pubkey is None:
+                drop = cid in self._ephemeral
+            else:
+                drop = (self._ephemeral.get(cid) == pubkey
+                        or pubkey in json.dumps(self.results[cid]))
+            if drop:
+                self.results.pop(cid, None)
+                self._ephemeral.pop(cid, None)
+        self._save_mailbox()
+
+    async def _finish(self, cid: str, action: str, coro, about: Optional[str] = None) -> None:
         try:
             result: dict[str, Any] = {"ok": True, "result": await coro}
         except Refused as exc:
@@ -367,7 +436,7 @@ class Service:
         except Exception:
             logger.exception("command %s failed", action)
             result = {"ok": False, "error": "internal error"}
-        self._record(cid, result)
+        self._record(cid, result, action=action, about=about)
         self.write_runtime()
 
     def _run_action(self, cmd: dict[str, Any]) -> Any:
@@ -401,6 +470,10 @@ class Service:
             data = json.loads((self.data_dir / "mailbox.json").read_text(encoding="utf-8"))
             processed, results = data["processed"], data["results"]
             if isinstance(processed, list) and isinstance(results, dict):
+                # Review data never belongs here; an older version may have left some.
+                results = {k: v for k, v in results.items()
+                           if not (isinstance(v, dict) and isinstance(v.get("result"), dict)
+                                   and {"report", "reviews"} & set(v["result"]))}
                 return [str(i) for i in processed][-C.MAILBOX_PROCESSED_KEPT:], results
         except FileNotFoundError:
             pass
@@ -409,10 +482,12 @@ class Service:
         return [], {}
 
     def _save_mailbox(self) -> None:
-        self._write_json("mailbox.json", self._mailbox_payload())
+        self._write_json("mailbox.json", self._mailbox_payload(persist=True))
 
-    def _mailbox_payload(self) -> dict[str, Any]:
-        return {"processed": self.processed, "results": self.results}
+    def _mailbox_payload(self, *, persist: bool = False) -> dict[str, Any]:
+        results = {k: v for k, v in self.results.items()
+                   if not (persist and k in self._ephemeral)}
+        return {"processed": self.processed, "results": results}
 
     # ---------------------------------------------------------------- actions
 
@@ -465,10 +540,15 @@ class Service:
         return self._ledger_dismiss(_pubkey_arg(args["pubkey"]))
 
     async def _ledger_dismiss(self, pubkey: str) -> dict[str, Any]:
-        """The operator confirms they removed Advisor's access by hand (setperm <key> 0)."""
-        if self._review_active() and self.review["pubkey"] == pubkey:
+        """The operator confirms they removed Advisor's access by hand (setperm <key> 0).
+        Local only. Not while the page may be logging in to it right now."""
+        if pubkey == self._active_target():
             raise Refused("A review of this repeater is running. Wait for it to finish.")
-        await self._ledger_call(self.ledger.clear, pubkey)
+        if pubkey in self._recently_prepared():
+            raise Refused("Advisor was just made ready to review this repeater, so it may be"
+                          " logging in now. Try again in 10 minutes.")
+        if await self._ledger_call(self.ledger.clear, pubkey) is None:
+            raise Refused("Advisor couldn't update its list (revoke.json).")
         return {"pending": await self._refresh_pending()}
 
     async def _prepare(self, pubkey: str, name: str, admin: bool) -> dict[str, Any]:
@@ -493,19 +573,29 @@ class Service:
                               + _companion_message(exc)) from None
             finally:
                 await self._close(comp)
-            if admin:
-                # A2: on the ledger before the page sends the admin password.
-                try:
-                    await asyncio.to_thread(self.ledger.add, pubkey, name)
-                except (LedgerError, OSError, ValueError) as exc:
-                    self._ledger_fault(exc)
-                    raise Refused("Advisor couldn't write its list of repeaters to remove its"
-                                  " access from, so logging in as admin isn't safe.") from None
-                await self._refresh_pending()
+            key = comp.own_pubkey_hex
+            assert key is not None              # open() succeeded, so SELF_INFO gave it
+            # A2 (Revision 2): every login is tracked before the page may send it, whatever
+            # the page says it will use: a "guest" password may be the admin one.
+            try:
+                await asyncio.to_thread(self.ledger.add, pubkey, name, key)
+            except LedgerFull:
+                raise Refused("Advisor is already tracking %d repeaters where it may still be"
+                              " an admin. Resolve those first (see the banner)."
+                              % C.LEDGER_MAX) from None
+            except KeyConflict:
+                raise Refused("An older Advisor key may still be an admin on this repeater."
+                              " Remove it by hand first (see the banner).") from None
+            except (LedgerError, OSError, ValueError) as exc:
+                self._ledger_fault(exc)
+                raise Refused("Advisor couldn't write its list of repeaters to remove its"
+                              " access from (revoke.json), so logging in isn't safe.") from None
+            self._faults.pop("ledger", None)
             self._prepared[pubkey] = (self._clock(), name)
+            await self._refresh_pending()
         finally:
             self._companion_lock.release()
-        return {"ready": True, "pubkey": pubkey, "name": name, "advisor_key": self.advisor_key}
+        return {"ready": True, "pubkey": pubkey, "name": name, "advisor_key": key}
 
     async def _start_review(self, pubkey: str, window_s: int, role: str,
                             fw_level: Optional[int]) -> dict[str, Any]:
@@ -518,6 +608,9 @@ class Service:
                           " Start again.")
         if self._review_active():
             raise Refused("A review is running. Wait for it to finish, or cancel it.")
+        if "ledger" in self._faults:
+            raise Refused("Advisor's list of repeaters to remove its access from (revoke.json)"
+                          " can't be used. Fix it first.")
         self._check_limits(pubkey)
         host, port = self._companion_target()
         del self._prepared[pubkey]
@@ -569,6 +662,7 @@ class Service:
             n = await asyncio.to_thread(store.forget, pubkey)
         if not self._review_active() and (pubkey is None or self.review["pubkey"] == pubkey):
             self.review = _idle_review()       # A14: runtime.json holds only the current one
+        self._purge_results(pubkey)
         await self._refresh_pins()
         return {"forgotten": n}
 
@@ -579,7 +673,7 @@ class Service:
         if idle and (self._last_retry_at is None
                      or not 0 <= now - self._last_retry_at < C.REVOKE_RETRY_MIN_S):
             self._last_retry_at = now
-            self._retry_task = self._spawn(self.retry_ledger(set()))
+            self._retry_task = self._spawn(self.retry_ledger(set(), force=True))
         return {"pending": pending}
 
     def _need_store(self) -> Store:
@@ -656,16 +750,22 @@ class Service:
         error: Optional[str] = None
         outcome = "done"
         try:
-            if role == "admin":     # the page logged in as admin: make sure it's tracked
-                await self._ledger_call(self.ledger.add, pubkey, name)
-            # Other repeaters still waiting for their revocation go first (A2), bounded.
-            if any(e["pubkey"] != pubkey for e in self._pending):
-                self._on_progress("revoke", 0.0)
+            # prepare put it on the ledger; this only re-adds it if it went missing since.
+            entry = await self._ensure_tracked(pubkey, name, self.advisor_key)
+            start_since = entry["since"] if entry else None
+            # Other repeaters still waiting for their revocation go first (A2), bounded. Its
+            # own try: nothing it raises may skip this review's revoke below.
             try:
+                if any(e["pubkey"] != pubkey for e in self._pending):
+                    self._on_progress("revoke", 0.0)
                 await asyncio.wait_for(self.retry_ledger({pubkey}, cancel=cancel),
                                        C.PRE_REVIEW_RETRY_MAX_S)
             except asyncio.TimeoutError:
                 logger.info("review %s: ledger retry took too long; reviewing anyway", rid)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logger.exception("review %s: ledger retry failed; reviewing anyway", rid)
             async with self._companion_lock:
                 comp: Optional[AdvisorCompanion] = None
                 try:
@@ -674,11 +774,25 @@ class Service:
                     else:
                         comp = self._companion(host, port, contracts.MAX_MESH_REQUESTS_PER_REVIEW
                                                - C.REVOKE_RESERVE)
+                        session = comp
+                        # The start login is the session's first request: its "not admin" is
+                        # trustworthy if nothing to this repeater went unanswered before it.
+                        quiet = self._quiet_at(None, pubkey) <= time.monotonic()
+
+                        async def on_admin() -> None:
+                            await self._ensure_tracked(pubkey, name, session.own_pubkey_hex)
+
+                        async def on_not_admin() -> None:
+                            if (role != "admin" and quiet and start_since is not None
+                                    and pubkey not in session.unanswered_at
+                                    and session.own_pubkey_hex == entry["advisor_key"]):
+                                await self._record_check(pubkey, "not_admin", entry)
+
                         self.review["state"] = "running"
                         snapshot, facts = await collect(
                             comp, pubkey=pubkey, name=name, window_s=window_s, page_role=role,
                             progress=self._on_progress, cancel=cancel,
-                            on_admin=lambda: self._ledger_call(self.ledger.add, pubkey, name))
+                            on_admin=on_admin, on_not_admin=on_not_admin)
                 except Hijacked:
                     outcome, error = "failed", HIJACKED
                 except CompanionError as exc:
@@ -694,9 +808,11 @@ class Service:
                 finally:
                     # A1: on every path, the last thing on the mesh is the self-revoke.
                     try:
-                        if await self._needs_revoke(pubkey, role, facts):
+                        setperm_first = await self._end_action(pubkey, role, facts)
+                        if setperm_first is not None:
                             self._on_progress("setperm", 0.98)
-                            await self._revoke_target(comp, pubkey, name, host, port)
+                            await self._revoke_target(comp, pubkey, name, host, port,
+                                                      setperm_first=setperm_first)
                     finally:
                         if comp is not None:
                             if comp.own_pubkey_hex:
@@ -754,38 +870,91 @@ class Service:
         return report
 
     # ---------------------------------------------------------------- revocation (A1, A2)
+    #
+    # Revision 2. An entry leaves the ledger only through _record_check(..., "not_admin"),
+    # i.e. a blank login from the entry's own Advisor key that came back "not admin" from
+    # _check, which sends it only once no request to that repeater can still be answered
+    # (CONFIRM_QUIET_S), and at least CONFIRM_DELAY_S after a setperm; or by the operator
+    # (ledger_dismiss). Silence and LOGIN_FAIL never clear it.
 
-    async def _needs_revoke(self, pubkey: str, role: str, facts: Optional[dict]) -> bool:
+    async def _ensure_tracked(self, pubkey: str, name: str,
+                              key: Optional[str]) -> Optional[dict]:
+        """The ledger entry for ``pubkey``, added for ``key`` if it is missing (an existing
+        one is left as it is, not re-armed). None when the ledger can't be used."""
+        pending = await self._ledger_call(self.ledger.pending)
+        if pending is None:
+            return None
+        entry = _find(pending, pubkey)
+        if entry is None and key:
+            try:
+                await asyncio.to_thread(self.ledger.add, pubkey, name, key)
+            except (LedgerFull, KeyConflict) as exc:
+                logger.warning("could not track a repeater (%s)", type(exc).__name__)
+            except (LedgerError, OSError, ValueError) as exc:
+                self._ledger_fault(exc)
+                return None
+            entry = _find(await self._refresh_pending(), pubkey)
+        return entry
+
+    async def _end_action(self, pubkey: str, role: str, facts: Optional[dict]) -> Optional[bool]:
+        """How a review ends: True = setperm, then confirm; False = check first, setperm
+        only if still admin; None = nothing to do (its entry was cleared at the start)."""
         if role == "admin" or (facts is not None and facts.get("admin")):
             return True
         pending = await self._ledger_call(self.ledger.pending)
-        # Ledger unreadable: assume the worst and revoke anyway.
-        return pending is None or any(e["pubkey"] == pubkey for e in pending)
+        if pending is None:
+            return True             # ledger unreadable: assume the worst
+        return False if _find(pending, pubkey) is not None else None
 
-    @staticmethod
-    async def _login_check(comp: AdvisorCompanion, pubkey: str) -> str:
-        """Blank login: "admin", "not_admin" (non-admin, or refused), or "no_reply".
+    def _quiet_at(self, comp: Optional[AdvisorCompanion], pubkey: str) -> float:
+        """Monotonic time from which a blank login to ``pubkey`` can be trusted: no request
+        to it unanswered (in this session or an earlier one) for CONFIRM_QUIET_S before."""
+        t = max(self._started_mono, self._unanswered.get(pubkey, 0.0))
+        if comp is not None:
+            t = max(t, comp.unanswered_at.get(pubkey, 0.0))
+        return t + C.CONFIRM_QUIET_S
 
-        login_blank returns None both for a refusal and for no answer; only a refusal
-        proves the key is gone, so they are told apart by the companion's timeout counter
-        (a timeout raises it, an answer resets it)."""
-        before = comp.consecutive_timeouts
-        result = await comp.login_blank(pubkey)
-        if result is None:
-            return "no_reply" if comp.consecutive_timeouts > before else "not_admin"
-        return "admin" if result["is_admin"] or result["acl_role"] == 3 else "not_admin"
+    async def _wait_until(self, when: float, cancel: Optional[asyncio.Event]) -> bool:
+        """Sleep until monotonic ``when``. False (at once) on stop() or ``cancel``."""
+        while True:
+            if self._stop.is_set() or (cancel is not None and cancel.is_set()):
+                return False
+            remaining = when - time.monotonic()
+            if remaining <= 0:
+                return True
+            await self._sleep(min(remaining, 0.25))
 
-    @classmethod
-    async def _setperm_and_check(cls, comp: AdvisorCompanion, pubkey: str) -> str:
+    async def _check(self, comp: AdvisorCompanion, pubkey: str,
+                     cancel: Optional[asyncio.Event]) -> str:
+        """A blank login whose answer can be trusted: "admin", "not_admin" or "no_reply";
+        "deferred" (nothing sent) when the quiet wait was cut short by stop() or cancel."""
+        if not await self._wait_until(self._quiet_at(comp, pubkey), cancel):
+            return "deferred"
+        return (await comp.login_blank(pubkey))["outcome"]
+
+    async def _revoke_procedure(self, comp: AdvisorCompanion, pubkey: str, *,
+                                setperm_first: bool,
+                                cancel: Optional[asyncio.Event] = None) -> str:
+        """[check; if admin:] setperm <own key> 0, wait CONFIRM_DELAY_S, check. Returns the
+        last check's outcome ("deferred" if a wait was cut short)."""
+        if not setperm_first:
+            outcome = await self._check(comp, pubkey, cancel)
+            if outcome != "admin":
+                return outcome
         assert comp.own_pubkey_hex is not None
         await comp.cli(pubkey, contracts.revoke_command(comp.own_pubkey_hex))  # reply ignored
-        return await cls._login_check(comp, pubkey)
+        if not await self._wait_until(time.monotonic() + C.CONFIRM_DELAY_S, cancel):
+            return "deferred"
+        return await self._check(comp, pubkey, cancel)
 
     async def _revoke_target(self, comp: Optional[AdvisorCompanion], pubkey: str, name: str,
-                             host: str, port: int) -> None:
-        """setperm <own key> 0 then a confirming blank login: on the review's own session
-        if it is still usable (it kept REVOKE_RESERVE requests back), else on a fresh one."""
-        await self._ledger_call(self.ledger.add, pubkey, name)
+                             host: str, port: int, *, setperm_first: bool) -> None:
+        """The end of a review: on the review's own session if it is still usable (it kept
+        REVOKE_RESERVE requests back), else on a fresh one."""
+        key = (comp.own_pubkey_hex if comp is not None else None) or self.advisor_key
+        entry = await self._ensure_tracked(pubkey, name, key)
+        if comp is not None:
+            self._absorb(comp)      # its unanswered requests count for a fresh session too
         outcome: Optional[str] = None
         sessions: list[Optional[AdvisorCompanion]] = []
         if comp is not None and comp.own_pubkey_hex:
@@ -800,66 +969,148 @@ class Service:
                     await session.ensure_contact(pubkey, name)
                 else:
                     session.request_budget = contracts.MAX_MESH_REQUESTS_PER_REVIEW
-                outcome = await self._setperm_and_check(session, pubkey)
+                if entry is not None and session.own_pubkey_hex != entry["advisor_key"]:
+                    outcome = "key_changed"     # the check would say nothing about that key
+                else:
+                    outcome = await self._revoke_procedure(session, pubkey,
+                                                           setperm_first=setperm_first)
                 break
             except CompanionError as exc:
                 logger.info("self-revoke attempt failed (%s)", type(exc).__name__)
             finally:
                 if fresh is not None:
                     await self._close(fresh)
-        await self._record_revoke(pubkey, outcome)
-
-    async def _record_revoke(self, pubkey: str, outcome: Optional[str]) -> None:
-        if outcome == "not_admin":
-            await self._ledger_call(self.ledger.clear, pubkey)
-            logger.info("admin access removed and confirmed")
+        if entry is not None:
+            await self._record_check(pubkey, outcome, entry)
         else:
-            error = {"admin": "still admin after setperm",
-                     "no_reply": "no reply when checking that access was removed"}.get(
-                outcome or "", "could not reach Advisor's companion")
-            await self._ledger_call(self.ledger.set_error, pubkey, error)
-            logger.warning("admin access not confirmed removed (%s)", outcome or "unreachable")
+            logger.warning("self-revoke not recorded: the ledger can't be used")
+
+    async def _record_check(self, pubkey: str, outcome: Optional[str], entry: dict) -> None:
+        """Write a check's outcome. Only "not_admin" clears, and only if the entry wasn't
+        re-armed (a newer ``since``) after ``entry`` was read. Anything else keeps it, with
+        a status, an error and the next retry time (backoff)."""
+        if outcome == "not_admin":
+            cleared = await self._ledger_call(
+                functools.partial(self.ledger.clear, pubkey, if_since_le=entry["since"]))
+            if cleared:
+                logger.info("admin access removed and confirmed")
+            else:
+                logger.info("access check passed but the entry changed meanwhile; kept")
+            await self._refresh_pending()
+            return
+        now = self._clock()
+        status, error = {
+            "admin": ("still_admin", STILL_ADMIN_ERROR),
+            "no_reply": ("unconfirmed", NO_REPLY_ERROR),
+            "key_changed": ("key_changed", KEY_CHANGED_ERROR),
+            "deferred": (entry["status"], DEFERRED_ERROR),
+        }.get(outcome or "", (entry["status"], UNREACHABLE_ERROR))
+        fields: dict[str, Any] = {"status": status, "last_error": error, "last_try": now}
+        if outcome == "key_changed":
+            fields["next_try"] = None           # nothing to retry with this key
+        else:
+            tries = int(entry.get("tries") or 0) + 1
+            delay = C.RETRY_BACKOFF_FIRST_S * C.RETRY_BACKOFF_FACTOR ** min(tries - 1, 32)
+            fields.update(tries=tries, next_try=now + min(delay, C.RETRY_BACKOFF_MAX_S))
+        await self._ledger_call(functools.partial(self.ledger.update, pubkey, **fields))
+        logger.warning("admin access not confirmed removed (%s)", outcome or "unreachable")
         await self._refresh_pending()
 
+    @staticmethod
+    def _due(entry: dict, now: float) -> bool:
+        return entry["status"] != "key_changed" and (entry["next_try"] is None
+                                                     or entry["next_try"] <= now)
+
+    def _skip(self, pubkey: str, exclude: set[str]) -> bool:
+        """Never check a repeater whose owner may be logging in right now (prepared in the
+        last 10 minutes, or under review): clearing it then would lose track."""
+        return (pubkey in exclude or pubkey == self._active_target()
+                or pubkey in self._recently_prepared())
+
+    def _retry_budget_left(self) -> int:
+        now = self._clock()
+        self._retry_mesh = [t for t in self._retry_mesh if -3600.0 < now - t < 3600.0]
+        return C.RETRY_MESH_PER_HOUR - len(self._retry_mesh)
+
     async def retry_ledger(self, exclude: set[str], *,
-                           cancel: Optional[asyncio.Event] = None) -> None:
-        """Try to remove Advisor's access from every pending repeater (A2), one companion
-        session each: blank login; if admin, setperm and a confirming login. Skips
-        ``exclude``, the repeater under review, and any prepared in the last 10 minutes
-        (its owner may be logging in right now; clearing it then would lose track)."""
+                           cancel: Optional[asyncio.Event] = None, force: bool = False) -> None:
+        """Try to remove Advisor's access from every pending repeater that is due (all of
+        them with ``force``), one companion session each: check; if admin, setperm and
+        check again. Skips ``exclude`` and _skip(); stops when the hourly retry budget
+        (RETRY_MESH_PER_HOUR mesh requests) can't cover one more entry."""
         try:
             host, port = self._companion_target()
         except Refused:
             return
-        pending = await self._ledger_call(self.ledger.pending) or []
-        for entry in pending:
-            pubkey = entry["pubkey"]
-            if (pubkey in exclude or pubkey == self._active_target()
-                    or pubkey in self._recently_prepared()):
+        pending = await self._ledger_call(self.ledger.pending)
+        if pending is None:
+            return
+        if self._retry_budget_left() >= C.REVOKE_BUDGET:
+            self._faults.pop("retry_budget", None)
+        for first in pending:
+            pubkey = first["pubkey"]
+            if self._skip(pubkey, exclude) or not (force or self._due(first, self._clock())):
                 continue
             if self._stop.is_set() or (cancel is not None and cancel.is_set()):
                 break
             async with self._companion_lock:
-                outcome: Optional[str] = None
-                comp = self._companion(host, port, C.REVOKE_BUDGET)
-                try:
-                    await self._open(comp)
-                    await comp.ensure_contact(pubkey, entry["name"])
-                    outcome = await self._login_check(comp, pubkey)
-                    if outcome == "admin":
-                        outcome = await self._setperm_and_check(comp, pubkey)
-                except CompanionError as exc:
-                    logger.info("ledger retry attempt failed (%s)", type(exc).__name__)
-                finally:
-                    await self._close(comp)
-                await self._record_revoke(pubkey, outcome)
+                # Again, now that nothing else can use the companion: a prepare may have run
+                # while this waited for the lock (#4).
+                if self._skip(pubkey, exclude):
+                    continue
+                current = _find(await self._ledger_call(self.ledger.pending) or [], pubkey)
+                if current is None or current["since"] != first["since"]:
+                    continue                    # cleared, or re-armed by a newer login
+                if self._stop.is_set() or (cancel is not None and cancel.is_set()):
+                    break
+                if self._retry_budget_left() < C.REVOKE_BUDGET:
+                    self._faults["retry_budget"] = (
+                        "Advisor paused its access checks: it used its %d mesh requests for"
+                        " them this hour. They resume later." % C.RETRY_MESH_PER_HOUR)
+                    logger.warning("ledger retry stopped: hourly mesh budget used")
+                    break
+                await self._retry_one(host, port, first, cancel)
         await self._refresh_pending()
 
-    async def _startup_retry(self) -> None:
+    async def _retry_one(self, host: str, port: int, entry: dict,
+                         cancel: Optional[asyncio.Event]) -> None:
+        """One entry, under the companion lock. A different Advisor key: no login at all."""
+        pubkey = entry["pubkey"]
+        if entry["advisor_key"] is None or (self.advisor_key is not None
+                                            and entry["advisor_key"] != self.advisor_key):
+            await self._record_check(pubkey, "key_changed", entry)
+            return
+        outcome: Optional[str] = None
+        comp = self._companion(host, port, C.REVOKE_BUDGET)
+        try:
+            await self._open(comp)
+            if comp.own_pubkey_hex != entry["advisor_key"]:
+                outcome = "key_changed"
+            else:
+                await comp.ensure_contact(pubkey, entry["name"])
+                outcome = await self._revoke_procedure(comp, pubkey, setperm_first=False,
+                                                       cancel=cancel)
+        except CompanionError as exc:
+            logger.info("ledger retry attempt failed (%s)", type(exc).__name__)
+        finally:
+            await self._close(comp)
+            if comp.mesh_requests:
+                self._retry_mesh.extend([self._clock()] * comp.mesh_requests)
+                self._save_state()
+        await self._record_check(pubkey, outcome, entry)
+
+    async def _ledger_loop(self) -> None:
+        """Retry due entries LEDGER_START_DELAY_S after start, then every LEDGER_TICK_S
+        while nothing else uses the companion. Backoff and the hourly budget bound it."""
         await self._sleep(C.LEDGER_START_DELAY_S)
-        if not self._stop.is_set():
-            self._last_retry_at = self._clock()
-            await self.retry_ledger(set())
+        while not self._stop.is_set():
+            idle = ((self._retry_task is None or self._retry_task.done())
+                    and not self._review_active() and not self._companion_lock.locked())
+            now = self._clock()
+            if idle and any(self._due(e, now) and not self._skip(e["pubkey"], set())
+                            for e in self._pending):
+                self._retry_task = self._spawn(self.retry_ledger(set()))
+            await self._sleep(C.LEDGER_TICK_S)
 
     # ---------------------------------------------------------------- companion state
 
@@ -877,8 +1128,18 @@ class Service:
 
     async def _close(self, comp: AdvisorCompanion) -> None:
         await comp.close()
+        self._absorb(comp)
         if self._comp_state != "error":
             self._comp_state = "idle"
+
+    def _absorb(self, comp: AdvisorCompanion) -> None:
+        """Keep a session's unanswered requests: their replies may still come in a later
+        session (openHop delivers them to whoever is connected)."""
+        for pk, t in comp.unanswered_at.items():
+            if t > self._unanswered.get(pk, 0.0):
+                self._unanswered[pk] = t
+        horizon = time.monotonic() - max(C.CONFIRM_QUIET_S, 3600.0)
+        self._unanswered = {k: v for k, v in self._unanswered.items() if v > horizon}
 
     def _set_advisor_key(self, key: Optional[str]) -> None:
         if key and PUBKEY_RE.fullmatch(key) and key != self.advisor_key:
@@ -889,7 +1150,7 @@ class Service:
 
     def _ledger_fault(self, exc: BaseException) -> None:
         logger.warning("revocation ledger error (%s)", type(exc).__name__)
-        self._faults["ledger"] = "the revocation ledger (revoke.json) can't be used"
+        self._faults["ledger"] = LEDGER_FAULT
 
     async def _ledger_call(self, fn, *args) -> Any:
         """A ledger operation in a thread. None on failure (reported as a problem)."""
@@ -916,7 +1177,8 @@ class Service:
                 logger.warning("could not read pins (%s)", type(exc).__name__)
 
     def _load_state(self) -> dict[str, Any]:
-        state: dict[str, Any] = {"advisor_key": None, "review_starts": [], "last_start": {}}
+        state: dict[str, Any] = {"advisor_key": None, "review_starts": [], "last_start": {},
+                                 "retry_mesh": []}
         try:
             data = json.loads((self.data_dir / C.STATE_FILE).read_text(encoding="utf-8"))
         except FileNotFoundError:
@@ -933,6 +1195,10 @@ class Service:
         if isinstance(starts, list):
             state["review_starts"] = [float(t) for t in starts
                                       if isinstance(t, (int, float))][-100:]
+        spent = data.get("retry_mesh")
+        if isinstance(spent, list):
+            state["retry_mesh"] = [float(t) for t in spent
+                                   if isinstance(t, (int, float))][-C.RETRY_MESH_PER_HOUR * 2:]
         last = data.get("last_start")
         if isinstance(last, dict):
             state["last_start"] = {k: float(v) for k, v in list(last.items())[:100]
@@ -942,9 +1208,11 @@ class Service:
 
     def _save_state(self) -> None:
         self._prune_limits(self._clock())
+        self._retry_budget_left()               # prunes _retry_mesh to the last hour
         self._write_json(C.STATE_FILE, {"schema": 1, "advisor_key": self.advisor_key,
                                         "review_starts": self._review_starts,
-                                        "last_start": self._last_start})
+                                        "last_start": self._last_start,
+                                        "retry_mesh": self._retry_mesh})
 
     # ---------------------------------------------------------------- runtime.json
 
@@ -974,6 +1242,7 @@ class Service:
         }
 
     def write_runtime(self) -> None:
+        self._expire_results()
         self._write_json("runtime.json", self.runtime_payload())
 
     def _write_json(self, name: str, payload: dict[str, Any]) -> None:

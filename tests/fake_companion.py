@@ -4,7 +4,8 @@ It speaks the frame formats ``advisor.companion`` relies on (openhop_core
 companion/frame_server/commands_*.py), records every payload the client sends, and answers
 from ``script[code]`` when present, else from built-in defaults. A script is a callable
 ``payload -> list of items``; an item is a payload (framed and written now), ``Later(delay,
-payload)`` (written after ``delay`` seconds), or ``CLOSE`` (drop the connection). An empty
+payload)`` (written after ``delay`` seconds), ``Call(delay, fn)`` (after ``delay`` seconds,
+write whatever payloads ``fn()`` returns then), or ``CLOSE`` (drop the connection). An empty
 list withholds the reply.
 
 Mesh requests (login, status, telemetry, binary, text) get a SENT with a fresh tag by
@@ -37,6 +38,12 @@ CLOSE = object()
 class Later:
     delay: float
     payload: bytes
+
+
+@dataclass
+class Call:
+    delay: float
+    fn: object
 
 
 def wire(payload: bytes) -> bytes:
@@ -148,7 +155,7 @@ class FakeCompanion:
             if item is CLOSE:
                 self.drop()
                 return
-            if isinstance(item, Later):
+            if isinstance(item, (Later, Call)):
                 self._later(item)
             else:
                 self.writer.write(wire(item))
@@ -156,7 +163,7 @@ class FakeCompanion:
     def _later(self, item):
         async def go():
             await asyncio.sleep(item.delay)
-            self.emit([item.payload])
+            self.emit(item.fn() if isinstance(item, Call) else [item.payload])
         t = asyncio.ensure_future(go())
         self._tasks.add(t)
         t.add_done_callback(self._tasks.discard)
@@ -221,13 +228,22 @@ class Repeater:
     """Answers the fake's mesh requests the way a MeshCore repeater would.
 
     ``admin``: Advisor's key is in the ACL as admin (a blank login comes back admin);
-    ``setperm`` (when ``setperm_works``) removes it, after which a blank login is refused
-    unless ``guest_ok``. ``silent`` holds command codes (or "cli:<text>") left unanswered;
-    ``close_after`` drops the connection on that mesh request (1-based, like a hijack).
+    ``setperm`` (when ``setperm_works``) removes it. A blank login from a key not in the ACL
+    succeeds as guest when ``guest_ok`` (no guest password); otherwise the firmware sends
+    NOTHING (MyMesh.cpp handleLoginReq returns 0, and a 0-length reply is never sent).
+    ``spurious_login_fail``: in that silent case, emit a LOGIN_FAIL anyway, as openHop does
+    when it misreads some other late reply (a test knob; it must never be believed).
+    ``late_status_s``: status replies come this late (after the client's timeout); one that
+    lands while a login to this repeater is pending is turned into a non-admin
+    LOGIN_SUCCESS and the login's real answer is lost, exactly as openHop's login handler
+    misparses it. ``login_delay_s`` is how long a login's real answer takes.
+    ``silent`` holds command codes (or "cli:<text>") left unanswered; ``close_after`` drops
+    the connection on that mesh request (1-based, like a hijack).
     """
 
     def __init__(self, fake, *, key=TARGET, admin=False, guest_ok=True, setperm_works=True,
-                 firmware="v1.19.0-abc", neighbours=5, settings=None, close_after=None):
+                 firmware="v1.19.0-abc", neighbours=5, settings=None, close_after=None,
+                 spurious_login_fail=False, late_status_s=None, login_delay_s=0.01):
         self.fake = fake
         self.key = key
         self.admin = admin
@@ -239,9 +255,14 @@ class Repeater:
         self.settings = dict(SETTINGS_REPLIES if settings is None else settings)
         self.silent = set()
         self.close_after = close_after
+        self.spurious_login_fail = spurious_login_fail
+        self.late_status_s = late_status_s
+        self.login_delay_s = login_delay_s
         self.mesh_seen = 0
         self.status_calls = 0
         self.cli_seen = []
+        self.login_pending = None           # the real answer of the login in flight, if any
+        self.misparsed = 0                  # late status replies read as a login answer
         for code in MESH:
             fake.script[code] = self._answer
 
@@ -277,8 +298,21 @@ class Repeater:
                 push = login_ok(pk=self.key, admin_code=1, acl=3)
             elif self.guest_ok:
                 push = login_ok(pk=self.key, admin_code=0, acl=0)
+            elif self.spurious_login_fail:
+                out.append(self._later(login_fail(pk=self.key)))
+                return out
             else:
-                push = login_fail(pk=self.key)
+                return out                  # refused: the firmware sends nothing at all
+            token = object()
+            self.login_pending = token
+
+            def real():
+                if self.login_pending is not token:
+                    return []               # openHop already gave a misread answer
+                self.login_pending = None
+                return [push]
+            out.append(Call(self.login_delay_s, real))
+            return out
         elif code == STATUS:
             self.status_calls += 1
             n = self.status_calls
@@ -287,6 +321,15 @@ class Repeater:
                 tx_air_s=100 + n, uptime_s=86_400 + 60 * n, rx_air_s=500 + 5 * n,
                 recv_flood=800 + 80 * n, flood_dups=200 + 20 * n, recv_errors=10 + n),
                 pk=self.key)
+            if self.late_status_s is not None:
+                def late(push=push):
+                    if self.login_pending is not None:
+                        self.login_pending = None
+                        self.misparsed += 1
+                        return [login_ok(pk=self.key, admin_code=0, acl=0)]
+                    return [push]
+                out.append(Call(self.late_status_s, late))
+                return out
         elif code == TELEMETRY:
             push = telemetry_push(bytes([1, 116]) + (400).to_bytes(2, "big")
                                   + bytes([1, 103]) + (215).to_bytes(2, "big", signed=True),

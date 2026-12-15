@@ -103,17 +103,21 @@ async def collect(comp: AdvisorCompanion, *, pubkey: str, name: str, window_s: i
                   page_role: str, progress: Callable[[str, float], None],
                   cancel: asyncio.Event,
                   on_admin: Optional[Callable[[], Awaitable[Any]]] = None,
+                  on_not_admin: Optional[Callable[[], Awaitable[Any]]] = None,
                   ) -> tuple[Snapshot, dict]:
     """Run one review session. Returns (snapshot, facts).
 
-    facts: ``{"admin": bool, "stopped": None | "cancelled" | "hijacked" | "budget"}``;
-    ``admin`` is True when the blank login came back admin at any point.
+    facts: ``{"admin": bool, "login": None | "admin" | "not_admin" | "no_reply",
+    "stopped": None | "cancelled" | "hijacked" | "budget"}``; ``admin`` is True when the blank
+    login came back admin. ``on_admin`` / ``on_not_admin`` are awaited right after that login
+    (the first mesh request of the session), before anything else is sent; whether a
+    "not admin" can be trusted is the caller's to judge (companion.py, "Unanswered requests").
 
     Raises CompanionError (incl. Hijacked / NotLoopback) only when the session can't start:
     the companion doesn't open or won't take the target as a contact.
     """
     snap = empty_snapshot(pubkey=pubkey, name=name, window_s=window_s, role=page_role)
-    facts: dict = {"admin": False, "stopped": None}
+    facts: dict = {"admin": False, "login": None, "stopped": None}
     done: set[str] = set()
     fw: list[Optional[tuple]] = [None]      # firmware version once known
 
@@ -154,12 +158,15 @@ async def collect(comp: AdvisorCompanion, *, pubkey: str, name: str, window_s: i
     async def login() -> None:
         check_cancel()
         result = await comp.login_blank(pubkey)
-        if result is None:
+        facts["login"] = result["outcome"]
+        if result["outcome"] == "no_reply":
             miss("login")       # role stays the page's, but we only try what a guest may
             return
-        is_admin = bool(result["is_admin"]) or result["acl_role"] == 3
+        is_admin = result["outcome"] == "admin"
         if is_admin and not facts["admin"] and on_admin is not None:
             await on_admin()    # A2: track the admin entry now, not only when the review ends
+        if not is_admin and on_not_admin is not None:
+            await on_not_admin()
         facts["admin"] = facts["admin"] or is_admin
         snap["role"] = "admin" if is_admin else ACL_ROLES.get(result["acl_role"], "guest")
         snap["firmware"]["level"] = result["fw_level"]

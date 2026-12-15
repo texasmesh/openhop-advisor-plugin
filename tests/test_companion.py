@@ -336,30 +336,71 @@ def test_ensure_contact_adds_when_missing_and_reports_table_full():
 def test_login_blank_success():
     async def t(fake, c):
         fake.script[fc.LOGIN] = lambda p: [fc.sent(timeout_ms=100), fc.login_fail(pk=OTHER),
-                                           fc.login_ok(acl=0x83, fw_level=2)]
+                                           fc.login_ok(admin_code=0, acl=0x83, fw_level=2)]
         res = await c.login_blank(T)
-        assert res == {"is_admin": True, "acl_role": 3, "fw_level": 2,
+        # ACL role 3 is admin even when the admin code says otherwise
+        assert res == {"outcome": "admin", "is_admin": True, "acl_role": 3, "fw_level": 2,
                        "server_time": 1_797_000_000}
         assert fake.mesh_frames() == [bytes([26]) + TARGET]
         assert c.mesh_requests == 1
         fake.script[fc.LOGIN] = lambda p: [fc.sent(), fc.login_ok(admin_code=0, acl=1)]
         res = await c.login_blank(T)
-        assert res["is_admin"] is False and res["acl_role"] == 1
+        assert res["outcome"] == "not_admin" and res["is_admin"] is False
+        assert res["acl_role"] == 1
+        fake.script[fc.LOGIN] = lambda p: [fc.sent(), fc.login_ok(admin_code=1, acl=0)]
+        assert (await c.login_blank(T))["outcome"] == "admin"
+        assert c.last_unanswered_at is None and c.unanswered_at == {}
     run(t)
 
 
-def test_login_blank_fail_and_timeout(monkeypatch):
+NO_REPLY = {"outcome": "no_reply", "is_admin": False, "acl_role": None, "fw_level": None,
+            "server_time": None}
+
+
+def test_login_fail_is_no_reply_and_counts_as_unanswered(monkeypatch):
+    """The firmware never answers a refused login: a LOGIN_FAIL is a misread late reply."""
     monkeypatch.setattr(AdvisorCompanion, "LOGIN_GRACE_S", 0.2)
 
     async def t(fake, c):
         fake.script[fc.LOGIN] = lambda p: [fc.sent(timeout_ms=0), fc.login_fail()]
-        assert await c.login_blank(T) is None
-        assert c.consecutive_timeouts == 0
+        before = time.monotonic()
+        assert await c.login_blank(T) == NO_REPLY
+        assert c.last_unanswered_at >= before and c.unanswered_at[T] == c.last_unanswered_at
+        assert c.consecutive_timeouts == 1
+    run(t)
+
+
+def test_login_timeout_is_no_reply(monkeypatch):
+    monkeypatch.setattr(AdvisorCompanion, "LOGIN_GRACE_S", 0.2)
+
+    async def t(fake, c):
         fake.script[fc.LOGIN] = lambda p: [fc.sent(timeout_ms=0)]
         started = time.monotonic()
-        assert await c.login_blank(T) is None
+        assert await c.login_blank(T) == NO_REPLY
         assert 0.15 < time.monotonic() - started < 1.0
-        assert c.consecutive_timeouts == 1
+        assert c.consecutive_timeouts == 1 and c.unanswered_at[T] >= started
+    run(t)
+
+
+def test_unanswered_is_tracked_per_target_for_every_kind_of_request():
+    async def t(fake, c):
+        assert await c.status(OTHER.hex()) is None
+        assert set(c.unanswered_at) == {OTHER.hex()}
+        assert await c.binary(T, bytes([7])) is None
+        assert await c.cli(T, "ver") is None
+        assert set(c.unanswered_at) == {OTHER.hex(), T}
+        assert c.last_unanswered_at == max(c.unanswered_at.values())
+    run(t)
+
+
+def test_a_cancelled_request_counts_as_unanswered():
+    async def t(fake, c):
+        task = asyncio.ensure_future(c.telemetry(T))
+        await asyncio.sleep(0.05)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert T in c.unanswered_at
     run(t)
 
 

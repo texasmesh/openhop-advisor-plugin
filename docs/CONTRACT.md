@@ -46,8 +46,8 @@ directory). The plugin-manager socket is `<data>/../../../plugin-manager.sock`, 
 |---|---|---|
 | `config.json` | written by the page (openHop's plugin settings API) | openHop's |
 | `runtime.json`, `mailbox.json` | written by the service, atomically | 0600 |
-| `state.json` | `{"schema": 1, "advisor_key", "review_starts", "last_start"}`: the companion key from the last session and the A12 limit clocks, so both survive a restart | 0600 |
-| `revoke.json` | the revocation ledger (A2) | 0600 |
+| `state.json` | `{"schema": 1, "advisor_key", "review_starts", "last_start", "retry_mesh"}`: the companion key from the last session, the A12 limit clocks and the times of the last hour's ledger-retry mesh requests, so all survive a restart | 0600 |
+| `revoke.json` | the revocation ledger (A2, below) | 0600 |
 | `advisor.db` | review history, SQLite (A14) | 0600, dir 0700 |
 
 ## config.json
@@ -76,7 +76,13 @@ Every action takes exactly the args listed: an unknown key is `"unknown args: <k
 one `"missing args: <k>"` (A15). The id is marked processed as soon as it is read; actions
 that touch the companion, the database or the ledger run in the background and their result
 appears in `mailbox.results[<id>]` when they finish (`{"ok": true, "result": {...}}` or
-`{"ok": false, "error": "<shown to the user>"}`).
+`{"ok": false, "error": "<shown to the user>"}`). A result over 256 KiB is replaced by
+`{"ok": false, "error": "That result is too large to show."}`.
+
+Results of `report` and `history` carry review data, so they don't accumulate: they also have
+`"expires_at": <epoch s>` (120 s ahead), are dropped from runtime.json once expired, are never
+written to mailbox.json, and are purged by `forget` (every result mentioning that pubkey) and
+`forget_all` (every `report` / `history` result). The page reads them within seconds.
 
 | action | args | result |
 |---|---|---|
@@ -88,36 +94,82 @@ appears in `mailbox.results[<id>]` when they finish (`{"ok": true, "result": {..
 | `report` | `review_id` | `{"report": <Report>}`; an error when unknown or over 256 KiB |
 | `forget` | `pubkey` | `{"forgotten": n}`: that repeater's reviews and pins |
 | `forget_all` | none | `{"forgotten": n}` |
-| `revoke_retry` | none | `{"pending": [...]}` (the ledger when asked); starts a ledger retry in the background, at most one per 60 s |
-| `ledger_dismiss` | `pubkey` (64 hex) | `{"pending": [...]}`; removes the entry without touching the mesh, for when the operator ran `setperm <advisor key> 0` on the repeater themselves |
+| `revoke_retry` | none | `{"pending": [...]}` (the ledger when asked); starts a ledger retry in the background, at most one per 60 s; it ignores the per-entry backoff but not the hourly budget |
+| `ledger_dismiss` | `pubkey` (64 hex) | `{"pending": [...]}`; removes the entry without touching the mesh, for when the operator ran `setperm <advisor key> 0` on the repeater themselves. Refused while that repeater is under review or was prepared in the last 10 minutes (the page may be logging in to it) |
 
-`prepare` refuses when the companion isn't usable (A4), a review is running, or a limit is
-reached (A12). It connects to the companion (no mesh traffic), makes sure the repeater is a
-contact, disconnects, and remembers the pubkey as prepared. With `admin: true` the repeater
-is added to the revocation ledger **before** the result is written, so before the page sends
-the password (A2).
+`prepare` refuses when the companion isn't usable (A4), a review is running, a limit is
+reached (A12), or the ledger can't take the entry. It connects to the companion (no mesh
+traffic), makes sure the repeater is a contact, disconnects, and **always** adds the repeater
+to the revocation ledger with the companion's current key (whatever `admin` says: the page
+may type the admin password for a "guest" review), **before** the result is written, so
+before the page sends any password (A2). Refused, with a message, when the ledger file can't
+be used, when it already holds 10 entries, or when the repeater is already tracked for a
+different (or unknown, pre-Revision 2) Advisor key. `admin` is still validated; it no longer
+changes what prepare does.
 
 `review` refuses unless the pubkey was prepared in the last 10 minutes (A15), no review is
-running, and the limits allow it: at most 6 review starts in the last hour, and 10 minutes
-between starts for the same repeater (A12). `role` is advisory: it decides what is tried,
-never what is allowed; a review with `role: "admin"` always ends with the self-revoke.
+running, the ledger is usable, and the limits allow it: at most 6 review starts in the last
+hour, and 10 minutes between starts for the same repeater (A12). `role` is advisory: it
+decides what is tried, never what is allowed; a review with `role: "admin"` always ends with
+the self-revoke.
 
 `forget` / `forget_all` refuse while a review of that repeater (any, for `forget_all`) runs.
 
 ### A review, as the service runs it
 
-1. Pending ledger entries for other repeaters are retried first (at most 2 min).
-2. One companion session (budget 45 mesh requests, 2 of them kept back for step 3): login,
-   owner info, telemetry, neighbours, status, settings (admin only), status samples.
-3. When the login was admin, the page said admin, or the repeater is on the ledger:
-   `setperm <advisor key> 0`, then a blank login. Non-admin or refused → the ledger entry is
-   cleared; still admin, or no reply → it stays, with `last_error` (A1, A2). This runs on
-   done, cancel and failure; on a fresh connection when the session's was taken.
+1. Due ledger entries for other repeaters are retried first (at most 2 min; a failure there
+   never stops the review or its revoke).
+2. One companion session (budget 45 mesh requests, 3 of them kept back for step 3): blank
+   login, owner info, telemetry, neighbours, status, settings (admin only), status samples.
+   If that first login answers "not admin", the page said guest, and no request to the
+   repeater went unanswered in the 45 s before it (this run or the previous one), the ledger
+   entry is cleared right there (compare-and-clear against the `since` read at the start).
+3. When the login was admin or the page said admin: `setperm <advisor key> 0`, then the
+   confirm check. Otherwise, when the entry is still on the ledger: the confirm check first,
+   and setperm + a second check only if it answers admin. This runs on done, cancel and
+   failure; on a fresh connection when the session's was taken (A1, A2).
 4. Rules → report, saved to `advisor.db` (also for a cancelled or failed review that read
    something), and shown in `runtime.review.report`.
 
-The ledger is also retried 10 s after the service starts and on `revoke_retry`. A repeater
-prepared in the last 10 minutes is never retried (its owner may be logging in).
+### The revocation ledger (A2, Revision 2)
+
+`revoke.json`: `{"schema": 1, "pending": [entry, ...]}`, at most 10 entries. An entry:
+
+```json
+{"pubkey": "<64 hex>", "name": "Hilltop", "since": 1797030900.1,
+ "advisor_key": "<64 hex>|null", "status": "pending|still_admin|unconfirmed|key_changed",
+ "last_error": "text|null", "last_try": 1797031000.0, "next_try": 1797031060.0, "tries": 1}
+```
+
+- `advisor_key`: the companion key that may be admin there; `null` for an entry written before
+  Revision 2. `since`: the latest prepare (or admin login) that tracked it; a check that read
+  an older `since` can't clear it. Times are epoch seconds; `last_try` / `next_try` null
+  until the first failed check.
+- `status`: `pending` (not checked yet, or a check couldn't run); `still_admin` (the check
+  answered admin after setperm); `unconfirmed` (no answer to the check, `last_error` "No
+  answer to the check. If this repeater has a guest password, Advisor can't confirm; remove
+  it yourself."); `key_changed` (the entry's `advisor_key` isn't the companion's current key:
+  no login is ever sent for it, `last_error` "Advisor's key changed since this review; remove
+  the old key by hand").
+- **The confirm check** is a blank login from the entry's own key, sent only when no request
+  to that repeater went unanswered (timed out, LOGIN_FAIL, cancelled, connection lost) in the
+  previous 45 s, in this session or an earlier one, counting service start as one; and at
+  least 10 s after a setperm. It clears the entry only when it answers "not admin". A
+  LOGIN_FAIL or no answer never clears (the firmware never answers a refused login; openHop
+  makes a LOGIN_FAIL out of some other late reply). Only `ledger_dismiss` removes an entry
+  otherwise.
+- **Retries** (blank check; if admin: setperm, 10 s, check): 10 s after start, then whenever
+  an entry is due (checked every 30 s while nothing else uses the companion), before each
+  review, and on `revoke_retry`. Per entry, `next_try` backs off 60 s, then ×4 after each
+  failed check, capped at 6 h (`revoke_retry` ignores it). All retries together send at most
+  20 mesh requests an hour; an entry starts only if 3 are left, and when they run out the pass
+  stops with a problem in runtime.json. A repeater prepared in the last 10 minutes or under
+  review is never retried, checked again after the companion lock is taken.
+- A file that can't be read or doesn't validate is left untouched and reported as a problem;
+  `prepare` and `review` are refused until it is fixed (fail closed).
+- **Shutdown**: a revoke or check interrupted by shutdown (openHop gives 5 s; the service
+  waits 0.5 s) is not finished: nothing waits for quiet or for the setperm delay once
+  stopping. The entry stays, and the retry at the next start takes it up.
 
 ## runtime.json (written atomically, at least every 5 s)
 
@@ -131,7 +183,8 @@ prepared in the last 10 minutes is never retried (its owner may be logging in).
   "advisor_key": "<64 hex>|null",
   "companion": {"state": "unset|idle|connecting|connected|error", "error": null,
                 "name": "Advisor", "port": 5003},
-  "ledger": {"pending": [{"pubkey", "name", "since", "last_error"}]},
+  "ledger": {"pending": [{"pubkey", "name", "since", "advisor_key", "status", "last_error",
+                          "last_try", "next_try", "tries"}]},
   "pins": {"Hilltop": "<64 hex>"},
   "limits": {"reviews_last_hour": 0, "max_per_hour": 6, "next_allowed": {"<64 hex>": 1797031500.0}},
   "review": {"state": "idle|preparing|running|done|failed|cancelled", "review_id", "pubkey",
@@ -143,7 +196,9 @@ prepared in the last 10 minutes is never retried (its owner may be logging in).
 ```
 
 - `manager` comes from the plugin manager's `status` op for this plugin's own id, every 30 s
-  (state lowercased). `mailbox.results` keeps the last 50.
+  (state lowercased). `mailbox.results` keeps the last 50 (`report` / `history` ones only
+  until their `expires_at`).
+- `ledger.pending`: the full ledger entries (above).
 - `advisor_key`: the companion's public key from the last session (persisted in `state.json`).
 - `companion.state`: `unset` (no port), `error` (non-loopback host, or the last connection
   failed; `error` says why), otherwise `idle`, `connecting` or `connected`.

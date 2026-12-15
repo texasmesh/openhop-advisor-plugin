@@ -24,6 +24,16 @@ answered. The alternative, flushing the queue just before sending, is not enough
 reply landing after the send would still be taken for the new one. Binary requests carry a
 tag and are matched by it, so they need no window.
 
+Unanswered requests (Revision 2). openHop matches a login reply by sender only: while a blank
+login is pending, any late RESPONSE from the target (a status, telemetry or binary reply to an
+earlier request) is parsed as the login's answer and comes out as LOGIN_FAIL or as a
+non-admin LOGIN_SUCCESS. So a blank login proves "not admin" only when no earlier request to
+that target can still be answered. Every mesh request that ends without its answer (timeout,
+a LOGIN_FAIL, cancellation, a lost connection) is recorded in ``unanswered_at[target]`` and
+``last_unanswered_at`` (monotonic time it was given up on); the service waits those out
+before a confirming login. A LOGIN_FAIL is never taken as an answer: a repeater sends nothing
+at all for a refused blank login, so a LOGIN_FAIL can only be such a misread.
+
 Logging never includes frame payloads, keys, names or CLI text (A18): codes and lengths only.
 """
 
@@ -158,6 +168,10 @@ class AdvisorCompanion:
         self.mesh_requests = 0
         self.consecutive_timeouts = 0
         self.own_pubkey_hex: Optional[str] = None
+        # Monotonic time of the latest mesh request that ended without its answer: to any
+        # target, and per target (64-hex key). See "Unanswered requests" above.
+        self.last_unanswered_at: Optional[float] = None
+        self.unanswered_at: dict[str, float] = {}
 
         self._reader: Optional[asyncio.StreamReader] = None
         self._writer: Optional[asyncio.StreamWriter] = None
@@ -494,9 +508,28 @@ class AdvisorCompanion:
             self._check_open()
         self._stale_until.pop(key, None)
 
-    def _timed_out(self, key: tuple[str, bytes]) -> None:
+    def _unanswered(self, pk: bytes) -> None:
+        now = time.monotonic()
+        self.last_unanswered_at = now
+        self.unanswered_at[pk.hex()] = now
+
+    @contextlib.contextmanager
+    def _tracked(self, pk: bytes):
+        """Around a mesh request and its wait: if it ends in an exception (cancelled, the
+        connection lost, ...) its reply may still come, so it counts as unanswered. Refusals
+        raised before anything was sent don't."""
+        try:
+            yield
+        except (NotAllowed, BudgetExceeded):
+            raise
+        except BaseException:
+            self._unanswered(pk)
+            raise
+
+    def _timed_out(self, key: tuple[str, bytes], pk: bytes) -> None:
         self.consecutive_timeouts += 1
         self._stale_until[key] = time.monotonic() + self.reply_timeout_s
+        self._unanswered(pk)
 
     def _answered(self) -> None:
         self.consecutive_timeouts = 0
@@ -533,32 +566,43 @@ class AdvisorCompanion:
             raise CompanionError("contact table full")
         raise CompanionError("could not add the contact")
 
-    async def login_blank(self, pubkey_hex: str) -> Optional[dict]:
-        """Log in with an empty password (A7). None on a fail push or no answer."""
+    async def login_blank(self, pubkey_hex: str) -> dict:
+        """Log in with an empty password (A7).
+
+        ``{"outcome", "is_admin", "acl_role", "fw_level", "server_time"}``; ``outcome`` is
+        ``"admin"`` (admin code 1 or ACL role 3), ``"not_admin"`` (any other success) or
+        ``"no_reply"`` (a timeout or a LOGIN_FAIL, which proves nothing: the firmware sends
+        no reply to a refused login, so a LOGIN_FAIL is openHop misreading some other reply).
+        A ``"not_admin"`` is only trustworthy when no earlier request to the target is still
+        unanswered (see ``unanswered_at``); that is the caller's to check."""
         pk = _pubkey(pubkey_hex)
         pk6 = pk[:_PK6]
         key = ("login", pk6)
-        await self._wait_stale(key)
-        _, timeout_ms, seq0 = await self._mesh_send(bytes([CMD_SEND_LOGIN]) + pk)
-        wait = min(timeout_ms / 1000.0 + self.LOGIN_GRACE_S, self.LOGIN_WAIT_CAP_S)
+        with self._tracked(pk):
+            await self._wait_stale(key)
+            _, timeout_ms, seq0 = await self._mesh_send(bytes([CMD_SEND_LOGIN]) + pk)
+            wait = min(timeout_ms / 1000.0 + self.LOGIN_GRACE_S, self.LOGIN_WAIT_CAP_S)
 
-        def match(p: bytes) -> bool:
-            if p[0] == PUSH_LOGIN_SUCCESS:
-                return len(p) >= 14 and p[2:8] == pk6
-            return p[0] == PUSH_LOGIN_FAIL and len(p) >= 8 and p[2:8] == pk6
+            def match(p: bytes) -> bool:
+                if p[0] == PUSH_LOGIN_SUCCESS:
+                    return len(p) >= 14 and p[2:8] == pk6
+                return p[0] == PUSH_LOGIN_FAIL and len(p) >= 8 and p[2:8] == pk6
 
-        push = await self._wait_push(match, seq0, wait)
-        if push is None:
-            self._timed_out(key)
-            return None
+            push = await self._wait_push(match, seq0, wait)
+        if push is None or push[0] == PUSH_LOGIN_FAIL:
+            # The login's real answer (if any) may still arrive: unanswered either way.
+            self._timed_out(key, pk)
+            return {"outcome": "no_reply", "is_admin": False, "acl_role": None,
+                    "fw_level": None, "server_time": None}
         self._answered()
-        if push[0] == PUSH_LOGIN_FAIL:
-            return None
         # [0x85][admin_code][pk6][server_time u32 @8][acl @12][fw_level @13]
         (server_time,) = struct.unpack_from("<I", push, 8)
+        acl_role = push[12] & 3
+        admin = push[1] == 1 or acl_role == 3
         return {
-            "is_admin": push[1] == 1,
-            "acl_role": push[12] & 3,
+            "outcome": "admin" if admin else "not_admin",
+            "is_admin": admin,
+            "acl_role": acl_role,
             "fw_level": push[13],
             "server_time": server_time,
         }
@@ -567,13 +611,14 @@ class AdvisorCompanion:
                            push_code: int) -> Optional[bytes]:
         pk6 = pk[:_PK6]
         key = (kind, pk6)
-        await self._wait_stale(key)
-        _, _, seq0 = await self._mesh_send(payload)
-        push = await self._wait_push(
-            lambda p: p[0] == push_code and len(p) >= 8 and p[2:8] == pk6,
-            seq0, self.reply_timeout_s)
+        with self._tracked(pk):
+            await self._wait_stale(key)
+            _, _, seq0 = await self._mesh_send(payload)
+            push = await self._wait_push(
+                lambda p: p[0] == push_code and len(p) >= 8 and p[2:8] == pk6,
+                seq0, self.reply_timeout_s)
         if push is None:
-            self._timed_out(key)
+            self._timed_out(key, pk)
             return None
         self._answered()
         return push[8:]
@@ -597,13 +642,15 @@ class AdvisorCompanion:
         request = bytes(request)
         if not request or request[0] not in ALLOWED_BINARY_REQS:
             raise NotAllowed("binary request type not allowed")
-        tag, _, seq0 = await self._mesh_send(bytes([CMD_SEND_BINARY_REQ]) + pk + request)
-        tag_bytes = struct.pack("<I", tag)
-        push = await self._wait_push(
-            lambda p: p[0] == PUSH_BINARY_RESPONSE and len(p) >= 6 and p[2:6] == tag_bytes,
-            seq0, self.reply_timeout_s)
+        with self._tracked(pk):
+            tag, _, seq0 = await self._mesh_send(bytes([CMD_SEND_BINARY_REQ]) + pk + request)
+            tag_bytes = struct.pack("<I", tag)
+            push = await self._wait_push(
+                lambda p: p[0] == PUSH_BINARY_RESPONSE and len(p) >= 6 and p[2:6] == tag_bytes,
+                seq0, self.reply_timeout_s)
         if push is None:
             self.consecutive_timeouts += 1
+            self._unanswered(pk)
             return None
         self._answered()
         return push[6:]
@@ -634,31 +681,32 @@ class AdvisorCompanion:
         key = ("cli", pk6)
         async with self._cli_lock:
             self._check_open()
-            await self._wait_stale(key)
-            self._msg_waiting.clear()
-            dropped = len(await self._drain())
-            if dropped:
-                logger.debug("discarded %d queued message(s) before a CLI request", dropped)
-            payload = (bytes([CMD_SEND_TXT_MSG, TXT_TYPE_CLI_DATA, 0])
-                       + struct.pack("<I", int(time.time())) + pk6 + command.encode("ascii"))
-            await self._mesh_send(payload)
-            deadline = time.monotonic() + self.reply_timeout_s
-            while True:
+            with self._tracked(pk):
+                await self._wait_stale(key)
                 self._msg_waiting.clear()
-                for frame in await self._drain():
-                    # [16][snr][0][0][pk6 @4][path_len @10][txt_type @11][ts @12][text @16]
-                    if (frame[0] == RESP_CONTACT_MSG_RECV_V3 and len(frame) >= 16
-                            and frame[4:10] == pk6 and frame[11] == TXT_TYPE_CLI_DATA):
-                        self._answered()
-                        text = frame[16:16 + CLI_REPLY_MAX]
-                        return text.decode("utf-8", errors="replace").rstrip("\x00")
-                    logger.debug("discarded message code=%d len=%d", frame[0], len(frame))
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    break
-                with contextlib.suppress(asyncio.TimeoutError):
-                    await asyncio.wait_for(self._msg_waiting.wait(),
-                                           min(remaining, self.MSG_POLL_S))
-                self._check_open()
-            self._timed_out(key)
+                dropped = len(await self._drain())
+                if dropped:
+                    logger.debug("discarded %d queued message(s) before a CLI request", dropped)
+                payload = (bytes([CMD_SEND_TXT_MSG, TXT_TYPE_CLI_DATA, 0])
+                           + struct.pack("<I", int(time.time())) + pk6 + command.encode("ascii"))
+                await self._mesh_send(payload)
+                deadline = time.monotonic() + self.reply_timeout_s
+                while True:
+                    self._msg_waiting.clear()
+                    for frame in await self._drain():
+                        # [16][snr][0][0][pk6 @4][path_len @10][txt_type @11][ts @12][text @16]
+                        if (frame[0] == RESP_CONTACT_MSG_RECV_V3 and len(frame) >= 16
+                                and frame[4:10] == pk6 and frame[11] == TXT_TYPE_CLI_DATA):
+                            self._answered()
+                            text = frame[16:16 + CLI_REPLY_MAX]
+                            return text.decode("utf-8", errors="replace").rstrip("\x00")
+                        logger.debug("discarded message code=%d len=%d", frame[0], len(frame))
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        break
+                    with contextlib.suppress(asyncio.TimeoutError):
+                        await asyncio.wait_for(self._msg_waiting.wait(),
+                                               min(remaining, self.MSG_POLL_S))
+                    self._check_open()
+            self._timed_out(key, pk)
             return None

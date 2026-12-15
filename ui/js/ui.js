@@ -52,6 +52,15 @@ function ledgerPending() {
   const p = rtObj('ledger').pending;
   return (Array.isArray(p) ? p : []).filter((e) => isObj(e) && hex64(e.pubkey)).slice(0, 50);
 }
+/* A pending entry for the repeater being prepared or reviewed right now is normal: the service
+ * clears it once the review's own login shows no admin access. Show it quietly, don't count it. */
+function ledgerChecking(e) {
+  if (e.status && e.status !== 'pending') return false;
+  const r = review();
+  if (reviewActive() && r.pubkey === e.pubkey) return true;
+  return !!(typeof RV !== 'undefined' && RV.flow && RV.sel && RV.sel.pubkey === e.pubkey);
+}
+const ledgerWarn = () => ledgerPending().filter((e) => !ledgerChecking(e));
 /* pins: name -> pubkey, as remembered after each review. */
 function pins() {
   const out = new Map();

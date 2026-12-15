@@ -210,6 +210,9 @@ button:active:not(:disabled), a.btn:active { transform: translateY(1px); }
 .banner .small { max-width: 70ch; }
 .ledger-list { list-style: none; margin: var(--s3) 0 0; padding: 0; display: grid; gap: var(--s3); }
 .ledger-name { margin-bottom: var(--s1); }
+.ledger-item { display: grid; gap: var(--s2); justify-items: start; }
+.ledger-item .cmd-row { justify-self: stretch; }
+.ledger-quiet { margin-bottom: var(--s3); } .ledger-checking { margin: 0; }
 
 /* ---------------------------------------------------------------- keys and commands */
 .key { font-family: var(--mono); font-size: var(--t1); color: var(--ink-2); overflow-wrap: anywhere; word-break: break-all; }
