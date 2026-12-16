@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.0.3-beta
+
+Fixed, from the 0.0.2-beta live test:
+
+- A CoreScope lookup that times out no longer stops the rest. On scope.txme.sh the links lookup (`/reach`) took longer than 8 s, and Advisor then skipped neighbours, analytics, noise history, battery and clock. Now only a failure that affects the whole server (can't connect, certificate problem, address not public) stops the lookups; anything else moves on to the next one.
+- The links lookup, which only adds context and is the slowest for the server, is now asked last.
+- The "Outside history" phase now says "CoreScope didn't answer its history questions" when that is what happened.
+
 ## 0.0.2-beta
 
 Advisor now shows every step of a review as it happens, can add optional outside context, and fixes the seven known issues from 0.0.1-beta.

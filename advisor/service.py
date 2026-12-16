@@ -1301,10 +1301,12 @@ class Service:
                     log.finish(seq, "skipped", reply="call budget used up",
                                takeaway="Not asked: CoreScope's call budget is used up")
                     failure = failure or ("budget" if not raw else None)
-                else:
-                    log.finish(seq, "failed", reply=exc.category)
-                    failure = exc.category
-                break
+                    break
+                log.finish(seq, "failed", reply=exc.category)
+                failure = exc.category
+                if exc.category in contracts.CORESCOPE_FATAL:
+                    break
+                continue
             if body is None:
                 if not raw:         # the first answer is a 404: it doesn't know the repeater
                     log.finish(seq, "answered", reply="not found (404)",
@@ -1343,7 +1345,8 @@ class Service:
                 log.phase("history", "skipped", reason={
                     "budget": "CoreScope's call budget is used up",
                 }.get(failure or "", "CoreScope doesn't know this repeater" if not_found
-                      else "CoreScope didn't answer" if failure else "no history asked"))
+                      else "CoreScope didn't answer its history questions" if failure
+                      else "no history asked"))
         self._publish()
 
     def _corescope_gave_up(self, log: _LiveLog, sources: dict[str, dict], instance: str,

@@ -1200,11 +1200,14 @@ class FixtureScope(CoreScope):
     """CoreScope answering from the recorded fixtures, with the real budgets and cache."""
     calls: list = []
     missing: set = set()            # kinds answered with a 404
+    failing: dict = {}              # kind -> CoreScopeError category
 
     async def fetch(self, kind, key, *, bucket):
         self._charge(bucket)
         FixtureScope.calls.append(kind)
         await asyncio.sleep(0.01)
+        if kind in FixtureScope.failing:
+            raise CoreScopeError(FixtureScope.failing[kind])
         if kind in FixtureScope.missing:
             return None
         return json.loads((CS_FIXTURES / (kind + ".json")).read_text())
@@ -1218,6 +1221,7 @@ class FixtureScope(CoreScope):
 def fixture_scope(monkeypatch):
     FixtureScope.calls = []
     FixtureScope.missing = set()
+    FixtureScope.failing = {}
     monkeypatch.setattr(service_mod, "CoreScope", FixtureScope)
     return FixtureScope
 
@@ -1840,3 +1844,33 @@ def test_stored_snapshot_keeps_only_the_mesh_lens_nodes_rules_use():
     kept = _stored_snapshot(snap)["context"]["meshlens"]["nodes"]
     assert set(kept) == {"aaaaaaaaaaaa", "bbbbbbbbbbbb"}
     assert len(snap["context"]["meshlens"]["nodes"]) == 2002      # the live snapshot is untouched
+
+
+
+def test_one_slow_corescope_endpoint_doesnt_stop_the_rest(openhop, fixture_scope):
+    """Live test 2026-12-16: scope.txme.sh's /reach timed out and every later lookup was
+    skipped. A timeout on one endpoint moves on; only server-wide failures stop."""
+    fixture_scope.failing = {"health": "timeout"}
+
+    async def t(service, fake, rep):
+        await review(service)
+        await wait_review(service)
+        rt = runtime(openhop)["review"]
+        assert fixture_scope.calls[:4] == ["health", "neighbors", "analytics",
+                                           "observer_metrics"]
+        assert rt["sources"]["corescope"]["state"] == "used"
+        assert rt["phases"]["history"]["state"] == "done"
+    with_fake(t, openhop, context=CS_ON)
+
+
+def test_a_server_wide_corescope_failure_stops_asking(openhop, fixture_scope):
+    fixture_scope.failing = {"health": "connect"}
+
+    async def t(service, fake, rep):
+        await review(service)
+        await wait_review(service)
+        rt = runtime(openhop)["review"]
+        assert fixture_scope.calls == ["health"]
+        assert rt["sources"]["corescope"]["state"] == "unreachable"
+        assert rt["phases"]["history"]["state"] == "skipped"
+    with_fake(t, openhop, context=CS_ON)

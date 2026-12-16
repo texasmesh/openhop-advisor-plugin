@@ -401,9 +401,14 @@ CORESCOPE_PATHS: dict[str, str] = {
     "node": "/api/nodes/{key}",
     "stats": "/api/stats",          # Test button only
 }
+# "reach" is context only and the most expensive endpoint on the server (it scans up to
+# 200,000 rows), so it goes last: a slow reach must not eat the budget the rules need.
 CORESCOPE_REVIEW_ORDER: tuple[str, ...] = (
-    "health", "reach", "neighbors", "analytics", "observer_metrics", "battery",
-    "clock_skew", "node")
+    "health", "neighbors", "analytics", "observer_metrics", "battery", "clock_skew",
+    "reach", "node")
+# Failures that mean the whole server is unusable: stop asking. Any other failure (a slow or
+# odd answer from one endpoint) moves on to the next lookup.
+CORESCOPE_FATAL: tuple[str, ...] = ("connect", "tls", "not_public", "invalid_url")
 
 # Mesh Lens read (C10)
 MESHLENS_RUNTIME = ("meshlens", "data", "runtime.json")   # relative to the plugins dir
