@@ -101,7 +101,7 @@ standards, not suggestions; where they differ from your habits, they win.
 
 - Never commit or print secrets, keys, or real mesh data (node names,
   positions, messages).
-- In examples and tests, use the callsign `K5KTF` and made-up node names.
+- In examples and tests, use the callsign `N0CALL` and made-up node names.
 
 ## Pull requests
 
