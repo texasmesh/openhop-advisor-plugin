@@ -364,7 +364,9 @@ class Service:
         # A manager call still blocked in its thread is abandoned, not awaited: the process
         # exits right after (see main.py).
         await asyncio.gather(*loops, return_exceptions=True)
-        self.write_runtime()
+        # A retry cancelled between clearing the ledger and refreshing its copy would leave a
+        # stale banner in runtime.json: read the file once more before the last write.
+        await self._refresh_pending()
 
     def stop(self) -> None:
         """Ask run() to finish. Call it from the event loop (a signal handler does)."""
