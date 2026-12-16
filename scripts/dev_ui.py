@@ -877,6 +877,10 @@ def run_cmd(st: dict, cmd: dict) -> dict:
             return {"ok": False, "error": "too many repeaters awaiting access removal"}
         if st["scenario"].get("damaged") == "1":
             return {"ok": False, "error": "the access list file is damaged"}
+        zero = st["scenario"].get("zerohop") == "1" and pk == HARBOUR
+        if st["next_allowed"].get(pk, 0) > now and not zero:
+            return {"ok": False, "error": "This repeater was reviewed less than 10 minutes ago. "
+                    "Try again in a few minutes."}
         st["prepared"][pk] = now
         if not any(e["pubkey"] == pk for e in st["ledger"]):
             st["ledger"].append(ledger_entry(
@@ -1046,6 +1050,8 @@ def runtime(st: dict) -> dict:
             "max_per_hour": 6,
             "next_allowed": {k: v for k, v in st["next_allowed"].items() if v > now},
             "zero_hop": {HARBOUR: True} if st["scenario"].get("zerohop") == "1" else {},
+            "zero_hop_reviews_last_hour": 3 if st["scenario"].get("zerohop") == "1" else 0,
+            "zero_hop_max_per_hour": 20,
         },
         "review": st["review"],
         "context_status": context_status(st, now),

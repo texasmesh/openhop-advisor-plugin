@@ -113,14 +113,27 @@ function blockedReason() {
   if (reviewActive()) return { why: 'A review is running. Wait for it to finish, or cancel it.' };
   if (!RV.sel) return { why: 'Pick a repeater above, or paste its public key.' };
   if (needSure() && !RV.sure) return { why: 'Tick “I’m sure this is my repeater” above to continue.' };
+  return null;   // the wait and hourly cap are hints (see limitHint); the service decides
+}
+/* Hints only: the service decides, and exempts verified zero-hop neighbours. Start stays enabled. */
+function limitHint() {
+  if (!RV.sel || isZeroHop()) return '';
   const lim = rtObj('limits');
-  if (isZeroHop()) return null;   // verified direct neighbour: no wait, no hourly cap
   const next = isObj(lim.next_allowed) ? toEpoch(lim.next_allowed[RV.sel.pubkey]) : null;
-  if (next && next > repeaterNow()) return { why: 'This repeater was reviewed recently. To keep the mesh quiet, you can review it again at ' + clockTime(next) + ' (in ' + inFuture(next) + ').' };
+  if (next && next > repeaterNow()) return 'The service may ask you to wait: this repeater was reviewed recently. It may allow another review at ' + clockTime(next) + ' (in ' + inFuture(next) + ').';
   if (Number.isInteger(lim.reviews_last_hour) && Number.isInteger(lim.max_per_hour) && lim.reviews_last_hour >= lim.max_per_hour) {
-    return { why: 'Advisor has run ' + lim.reviews_last_hour + ' reviews in the last hour, its limit, to keep the mesh quiet. Try again later.' };
+    return 'The service may refuse: ' + lim.reviews_last_hour + ' of ' + lim.max_per_hour + ' reviews used in the last hour.';
   }
-  return null;
+  return '';
+}
+function zeroNote() {
+  if (!isZeroHop()) return '';
+  const lim = rtObj('limits');
+  let t = 'Local repeater (0 hops): no wait between reviews';
+  if (Number.isInteger(lim.zero_hop_reviews_last_hour) && Number.isInteger(lim.zero_hop_max_per_hour)) {
+    t += '. ' + lim.zero_hop_reviews_last_hour + ' of ' + lim.zero_hop_max_per_hour + ' local reviews this hour';
+  }
+  return t;
 }
 function failMsg(title, text) { const e = new Error(text); e.title = title; return e; }
 function withTimeout(promise, ms) {
@@ -253,7 +266,7 @@ function initReview(root) {
           h('p', { class: 'hint', text: 'Longer gives steadier numbers. It doesn’t add much traffic: Advisor checks a few times over the window.' })),
         h('div', { class: 'check-row' }, rvEls.admin, h('label', { for: 'rv-admin', text: 'Also check settings (needs the admin password; Advisor removes its access afterwards)' })),
         h('p', { class: 'hint indent', id: 'rv-admin-hint', text: 'Without it, Advisor logs in as a guest and reads status, neighbours and telemetry only.' }),
-        h('p', { class: 'budget' }, h('strong', { text: 'Mesh traffic: ' }), 'a review sends about 20-36 short messages over the mesh, each with a reply. Advisor runs at most 6 reviews an hour, and one per repeater every 10 minutes.')),
+        h('p', { class: 'budget' }, h('strong', { text: 'Mesh traffic: ' }), 'a review sends about 20-36 short messages over the mesh, each with a reply. Advisor runs at most 6 reviews an hour and one per repeater every 10 minutes. A direct neighbour (0 hops) has no wait, up to 20 reviews an hour.')),
       step('3', 'Log in and start',
         h('div', { class: 'field' }, rvEls.pwLabel, pwInput, rvEls.pwHint),
         h('div', { class: 'actions' }, rvEls.start, rvEls.toComp), rvEls.why, rvEls.zero, rvEls.msg)));
@@ -358,9 +371,9 @@ function drawControls() {
   rvEls.start.disabled = busy || !!blocked;
   rvEls.start.setAttribute('aria-busy', busy ? 'true' : 'false');
   rvEls.start.textContent = { preparing: 'Getting ready…', login: 'Logging in…', starting: 'Starting review…' }[RV.flow] || 'Log in and start review';
-  rvEls.why.textContent = busy ? '' : blocked ? blocked.why : '';
+  rvEls.why.textContent = busy ? '' : blocked ? blocked.why : limitHint();
   rvEls.zero.hidden = !isZeroHop();
-  rvEls.zero.textContent = isZeroHop() ? 'Local repeater (0 hops): no wait between reviews' : '';
+  rvEls.zero.textContent = zeroNote();
   rvEls.toComp.hidden = busy || !(blocked && blocked.tab);
   for (const el of [rvEls.admin, rvEls.sure, rvEls.paste, rvEls.search]) el.disabled = busy;
   paint(rvEls.msg, [RV.msg], () => (RV.msg ? note(RV.msg.cls, RV.msg.title, RV.msg.text) : null));
