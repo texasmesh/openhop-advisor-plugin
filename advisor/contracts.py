@@ -445,7 +445,9 @@ def route_is_zero_hop(route: Optional["Route"]) -> bool:
 
 # Zero-hop targets (verified by the service from the companion's route at prepare/review
 # time, never from the page) are exempt from MIN_SECONDS_BETWEEN_SAME_TARGET and
-# MAX_REVIEWS_PER_HOUR; one review at a time and MAX_MESH_REQUESTS_PER_REVIEW still apply.
+# MAX_REVIEWS_PER_HOUR, but have their own cap ZERO_HOP_REVIEWS_PER_HOUR (a repeater with no
+# stored path back to Advisor floods its replies, so "local" is not guaranteed). One review
+# at a time and MAX_MESH_REQUESTS_PER_REVIEW still apply.
 # A review whose target route is unknown at start counts as before.
 
 # CoreScope retries: categories retried, delay before retry n (n = 1, 2) is
@@ -459,6 +461,11 @@ CORESCOPE_RETRY_BASE_S, CORESCOPE_RETRIES = 0.5, 2
 # retry never floods), each attempt counting against MAX_MESH_REQUESTS_PER_REVIEW. The
 # MAX_CONSECUTIVE_TIMEOUTS phase abort counts requests that failed after all retries.
 MESH_RETRY_BASE_S, MESH_RETRIES = 1.0, 2
+ZERO_HOP_REVIEWS_PER_HOUR = 20
+# Retries and the A11 window (0.0.4 review fix): only a request flagged as a retry
+# (companion methods' retry=True) may skip the window, and only if it repeats exactly what
+# timed out. When such a retry is answered, it is itself recorded as unanswered and the
+# window is re-armed, because the repeater's reply to the retry may still be in flight.
 
 # Events for a retry: the failed attempt is finished with state "retrying" and reply
 # "no answer, retrying in <n> s"; the retry is a new event whose title ends " (retry n of 2)".
