@@ -58,12 +58,12 @@
   ],
   "software": [
     {
-      "name": "Advisor icon",
+      "name": "Advisor logo",
       "version": "",
       "license": "MIT",
-      "url": "https://github.com/zfouts/openhop-advisor-plugin/blob/main/ui/icon.png",
+      "url": "https://github.com/zfouts/openhop-advisor-plugin/blob/main/docs/logo.png",
       "kind": "artwork",
-      "notes": "ui/icon.png. The starter template's placeholder icon (a plug); part of this project, under its license."
+      "notes": "ui/icon.png and docs/logo.png. Provided by the project owner; part of this project, under its license."
     },
     {
       "name": "Michroma",
