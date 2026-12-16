@@ -33,7 +33,7 @@ Nothing else; no telemetry. The page loads nothing from other sites. Without Cor
 
 ## Software
 
-Advisor's service uses only the Python standard library; `pyproject.toml` lists no runtime dependencies. The full list of what ships, with versions and licenses, is in the SBOM (`sbom.cdx.json`, CycloneDX) attached to each [release](https://github.com/zfouts/openhop-advisor-plugin/releases) and summarised on the About tab.
+Advisor's service uses only the Python standard library; `pyproject.toml` lists no runtime dependencies. The full list of what ships, with versions and licenses, is in the SBOM (`sbom.cdx.json`, CycloneDX) attached to each [release](https://github.com/texasmesh/openhop-advisor-plugin/releases) and summarised on the About tab.
 
 Advisor runs as a plugin of openHop Repeater ([openhop-dev](https://github.com/openhop-dev)).
 
@@ -58,7 +58,7 @@ The icon (`ui/icon.png`) is the starter template's placeholder (a plug). It is p
 - [openHop Repeater](https://github.com/openhop-dev). Advisor is one of its plugins.
 - [CoreScope](https://github.com/Kpa-clawbot/CoreScope) (GPL-3.0), the public mesh analyser that Advisor can query when you turn it on. Advisor calls only its public API. No CoreScope code is used or included.
 - Mesh Lens, the sibling openHop plugin whose runtime file Advisor can read, locally and read-only.
-- [openhop-plugin-starter](https://github.com/zfouts/openhop-plugin-starter), the template this plugin was made from.
+- [openhop-plugin-starter](https://github.com/texasmesh/openhop-plugin-starter), the template this plugin was made from.
 - Inspiration: the idea of a repeater tuning advisor comes from the Repeater Tuning Advisor at [meshcore.nexus/tuner](https://meshcore.nexus/tuner). No code or data from it is used, as it publishes no licence. Its ideas were checked against the firmware source, and several were corrected.
 
 ## Disclaimer

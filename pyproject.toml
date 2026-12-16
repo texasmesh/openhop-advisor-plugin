@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "openhop-advisor-plugin"
-version = "1.0.0"
+version = "1.0.1"
 description = "Reviews a MeshCore repeater you operate over the mesh and suggests settings to change. Advice only; never sees your password or changes the repeater."
 readme = "README.md"
 requires-python = ">=3.10"
@@ -16,7 +16,7 @@ dependencies = []
 dev = ["pytest>=8.2.0", "pytest-asyncio>=0.23.0", "ruff>=0.6.0", "build>=1.2"]
 
 [project.urls]
-Homepage = "https://github.com/zfouts/openhop-advisor-plugin"
+Homepage = "https://github.com/texasmesh/openhop-advisor-plugin"
 
 [project.scripts]
 openhop-advisor = "advisor.main:main"
@@ -37,8 +37,8 @@ include = ["advisor*"]
 
 # Read by scripts/catalogue_entry.py for the openHop plugin catalogue entry.
 [tool.openhop-starter]
-repository = "zfouts/openhop-advisor-plugin"
-category = "utility"
+repository = "texasmesh/openhop-advisor-plugin"
+category = "monitoring"
 tags = ["meshcore", "repeater", "diagnostics", "tuning"]
 logo = "ui/icon.png"
 

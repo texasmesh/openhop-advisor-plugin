@@ -28,7 +28,7 @@ PH_PACKAGE = "starter_example"
 PH_DIST = "openhop-starter-example-plugin"
 PH_SCRIPT = "openhop-starter-example"
 PH_NAME = "Starter Example"
-PH_REPO = "zfouts/openhop-plugin-starter"
+PH_REPO = "texasmesh/openhop-plugin-starter"
 # The wheel's file name spells the distribution with underscores.
 PH_WHEEL = PH_DIST.replace("-", "_")
 

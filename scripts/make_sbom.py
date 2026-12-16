@@ -44,7 +44,7 @@ SPEC_VERSION = "1.5"
 # Installed by venv/ensurepip, not by the plugin; left out unless the plugin needs them.
 TOOLING = {"pip", "setuptools", "wheel"}
 KIND_PROP = "openhop:kind"
-MESHKIT_URL = "https://github.com/zfouts/openhop-meshkit"
+MESHKIT_URL = "https://github.com/texasmesh/openhop-meshkit"
 VENDORED_RE = re.compile(r"^(?P<dir>(?:[^/]+/)+_vendor/meshkit)/")
 # CycloneDX component type for each about.toml [[bundled]] kind.
 BUNDLED_TYPES = {"vendored-code": "library", "font": "file", "artwork": "file", "data": "data"}
@@ -313,7 +313,7 @@ def vendored_components(names: list[str], root: Path) -> list:
         if not re.fullmatch(r"[0-9a-f]{7,40}", commit) or not version:
             raise SystemExit(f"{src}: needs a version and a source_commit")
         url = info.get("url", MESHKIT_URL)
-        purl = f"pkg:github/zfouts/openhop-meshkit@{commit}"
+        purl = f"pkg:github/texasmesh/openhop-meshkit@{commit}"
         comp = comps.setdefault(purl, {
             "type": "library",
             "bom-ref": purl,
