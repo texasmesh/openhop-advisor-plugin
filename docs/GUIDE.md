@@ -30,6 +30,10 @@ Advisor reviews remote repeaters only. It never reviews the repeater it runs on.
 
 A review sends up to 45 short requests over the mesh. Advisor runs one review at a time, at most 6 an hour, and at most one per repeater every 10 minutes.
 
+**Local repeaters have no wait.** If Advisor's companion has a known direct route with 0 hops to the repeater, the 10-minute wait and the 6-an-hour cap don't apply, because every request and reply stays on the local channel. Advisor's service checks this itself from the companion's stored route, never from the page. One review at a time and the 45-request cap still apply. A repeater's first review counts normally, since its route isn't known yet.
+
+**Retries.** A request that gets no answer is retried after 1 s, then 2 s (at most twice), only when the route to the repeater is known, so the retry goes direct and never floods the mesh. Every attempt counts toward the 45 requests. The login and the access-removal steps keep their own handling. A phase stops early after 3 requests in a row fail all their retries.
+
 ## Watch a review
 
 The review page shows what Advisor is doing, step by step, in seven phases:
@@ -42,7 +46,7 @@ The review page shows what Advisor is doing, step by step, in seven phases:
 6. **Outside history:** CoreScope only: how well others have heard the repeater lately, and its noise, battery and clock history.
 7. **Remove Advisor's access & confirm:** after an admin review, `setperm <its own key> 0`, then confirmation, then disconnect.
 
-A phase that doesn't apply (settings in a guest review, outside history with CoreScope off) is shown as skipped, with a one-line reason. Each step shows what it asks and why, the exact request and reply (a command, or a CoreScope address with the key shortened), how long it took, and a **takeaway**: what Advisor concluded from it. A step that gets no reply says so, and shows when it retries.
+A phase that doesn't apply (settings in a guest review, outside history with CoreScope off) is shown as skipped, with a one-line reason. Each step shows what it asks and why, the exact request and reply (a command, or a CoreScope address with the key shortened), how long it took, and a **takeaway**: what Advisor concluded from it. A step that gets no reply says so, and shows when it retries: a retried exchange appears as a "retrying" row, followed by "(retry 1 of 2)" and "(retry 2 of 2)" rows.
 
 Beside the steps, the **What it has learned so far** board collects the takeaways by topic: radio, traffic, links, settings, path IDs, and power and clock. Early entries are marked provisional. When the review ends, the board becomes the report, with final severities. Open a review from the history to replay its steps.
 
@@ -73,7 +77,9 @@ What this means in practice:
 
 - **What CoreScope sees.** The reviewed repeater's public key (in the address of each request), your public IP address, and the User-Agent `openhop-advisor/0.0`. The operator of that server can see these and when you made them.
 - **Who calls it.** Advisor's service makes the calls, not your browser, and only to public addresses, over `https` with certificate checks. It follows no redirects.
-- **How much.** At most 6 calls per review and 30 per hour. Test is limited to one every 10 seconds and 10 an hour, and 40 an hour counting everything. Answers are cached in memory for 10 minutes.
+- **How much.** At most 10 calls per review and 30 per hour. Test is limited to one every 10 seconds and 10 an hour, and 40 an hour counting everything. Answers are cached in memory for 10 minutes.
+- **Retries.** A timeout, connection failure or server error (HTTP 5xx) is retried after 0.5 s, then 1 s (at most twice per lookup), inside the 20-second budget. Each attempt counts as a call. A connection that still fails after retries stops the lookups; a slow or failing endpoint moves on to the next.
+- **What you see.** "Nothing on record" answers, such as no noise history because the repeater doesn't report as an observer, or no battery history, are neutral notes, not failures. Lookups skipped because the call budget is used show as "not needed". Heard-by data is used per observer, for example "heard by 1 observer, median +12 dB, 6009 packets", and link asymmetry prefers each observer's median SNR.
 - **If it fails.** A slow, unreachable or unfamiliar CoreScope never fails the review. The affected findings say "not enough data". If CoreScope doesn't know your repeater, Advisor says so.
 - **The review isn't held up.** Lookups run alongside the mesh review, and Advisor never waits on CoreScope before it removes its own access.
 - **Cleared when you leave.** Changing the instance, turning CoreScope off, or using Forget clears the cached answers.
@@ -132,8 +138,8 @@ The password is never kept. The repeater's location, if it reports one, is dropp
 
 **Everything under settings is unknown.** The review was a guest review. Run an admin review to check settings.
 
-**A review won't start.** Advisor allows one review at a time, 6 an hour, and one per repeater every 10 minutes. The page says which limit you hit and when it clears.
+**A review won't start.** Advisor allows one review at a time, 6 an hour, and one per repeater every 10 minutes (repeaters reached over a known 0-hop route are exempt from the last two). The page says which limit you hit and when it clears.
 
-**Some steps say they are missing.** A step that gets no reply is skipped and listed as missing, and the review continues. After 3 timeouts in a row Advisor gives up on that phase. A weak or busy link causes this. Try again later.
+**Some steps say they are missing.** A step that gets no reply is skipped and listed as missing, and the review continues. Requests are retried first (see Retries). After 3 requests in a row fail all their retries Advisor gives up on that phase. A weak or busy link causes this. Try again later.
 
 **The page says Advisor may still have admin access.** See [the banner](#the-admin-access-banner).
