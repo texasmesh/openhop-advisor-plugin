@@ -100,6 +100,11 @@ function selRisk() {
 const needSure = () => { const r = selRisk(); return r.dups.length > 0 || !!r.pin; };
 
 // ---------------------------------------------------------------- start: prepare, log in, review
+/* The service verified this target as a zero-hop neighbour (limits.zero_hop[pubkey] === true). */
+function isZeroHop() {
+  const z = rtObj('limits').zero_hop;
+  return !!(RV.sel && isObj(z) && z[RV.sel.pubkey] === true);
+}
 function blockedReason() {
   if (S.auth) return { why: 'Sign in to openHop first (see the message at the top of the page).' };
   if (!running()) return { why: "The Advisor service isn't running, so reviews can't start." };
@@ -109,6 +114,7 @@ function blockedReason() {
   if (!RV.sel) return { why: 'Pick a repeater above, or paste its public key.' };
   if (needSure() && !RV.sure) return { why: 'Tick “I’m sure this is my repeater” above to continue.' };
   const lim = rtObj('limits');
+  if (isZeroHop()) return null;   // verified direct neighbour: no wait, no hourly cap
   const next = isObj(lim.next_allowed) ? toEpoch(lim.next_allowed[RV.sel.pubkey]) : null;
   if (next && next > repeaterNow()) return { why: 'This repeater was reviewed recently. To keep the mesh quiet, you can review it again at ' + clockTime(next) + ' (in ' + inFuture(next) + ').' };
   if (Number.isInteger(lim.reviews_last_hour) && Number.isInteger(lim.max_per_hour) && lim.reviews_last_hour >= lim.max_per_hour) {
@@ -223,6 +229,7 @@ function initReview(root) {
   rvEls.pwHint = h('p', { class: 'hint', id: 'rv-pw-hint' });
   rvEls.start = h('button', { type: 'button', class: 'primary big', 'aria-describedby': 'rv-why', on: { click: startReview } });
   rvEls.why = h('p', { class: 'hint why', id: 'rv-why', 'aria-live': 'polite' });
+  rvEls.zero = h('p', { class: 'rv-zero', id: 'rv-zero', hidden: true });
   rvEls.toComp = h('button', { type: 'button', class: 'link-btn', text: 'Open the Settings tab', hidden: true, on: { click: () => showTab('settings') } });
   rvEls.msg = h('div', { 'aria-live': 'polite' });
   rvEls.status = h('div', { class: 'stack' });
@@ -249,7 +256,7 @@ function initReview(root) {
         h('p', { class: 'budget' }, h('strong', { text: 'Mesh traffic: ' }), 'a review sends about 20-36 short messages over the mesh, each with a reply. Advisor runs at most 6 reviews an hour, and one per repeater every 10 minutes.')),
       step('3', 'Log in and start',
         h('div', { class: 'field' }, rvEls.pwLabel, pwInput, rvEls.pwHint),
-        h('div', { class: 'actions' }, rvEls.start, rvEls.toComp), rvEls.why, rvEls.msg)));
+        h('div', { class: 'actions' }, rvEls.start, rvEls.toComp), rvEls.why, rvEls.zero, rvEls.msg)));
   drawList(); drawSelection(); drawControls();
 }
 
@@ -352,6 +359,8 @@ function drawControls() {
   rvEls.start.setAttribute('aria-busy', busy ? 'true' : 'false');
   rvEls.start.textContent = { preparing: 'Getting ready…', login: 'Logging in…', starting: 'Starting review…' }[RV.flow] || 'Log in and start review';
   rvEls.why.textContent = busy ? '' : blocked ? blocked.why : '';
+  rvEls.zero.hidden = !isZeroHop();
+  rvEls.zero.textContent = isZeroHop() ? 'Local repeater (0 hops): no wait between reviews' : '';
   rvEls.toComp.hidden = busy || !(blocked && blocked.tab);
   for (const el of [rvEls.admin, rvEls.sure, rvEls.paste, rvEls.search]) el.disabled = busy;
   paint(rvEls.msg, [RV.msg], () => (RV.msg ? note(RV.msg.cls, RV.msg.title, RV.msg.text) : null));
