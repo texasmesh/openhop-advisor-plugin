@@ -41,9 +41,10 @@ from .companion import (
     CompanionError,
     Hijacked,
 )
-from .contracts import NAME_MAX, PUBKEY_RE, REVIEW_ID_RE, ROLES, WINDOWS_S
+from .contracts import NAME_MAX, PUBKEY_RE, REVIEW_ID_RE, ROLES, WINDOWS_S, route_is_zero_hop
 from .corescope import (
-    CoreScope, CoreScopeBudget, CoreScopeError, canonical_instance, path_for, to_context)
+    CoreScope, CoreScopeBudget, CoreScopeError, canonical_instance, describe_heard_by, path_for,
+    to_context)
 from .events import EventLog
 from .ledger import KeyConflict, Ledger, LedgerError, LedgerFull
 from .manager import ManagerError, PluginManager, manager_socket
@@ -158,65 +159,86 @@ def _fmt_n(n: int, one: str, many: str) -> str:
     return "%d %s" % (n, one if n == 1 else many)
 
 
-def _corescope_summary(kind: str, ctx: dict) -> tuple[str, str, Optional[tuple[str, str, str]]]:
-    """(reply, takeaway, learned (topic, key, text) or None) for one CoreScope answer; every
-    number comes from the validated context, never text from the server."""
+_NOTHING = "nothing on record"      # an answer with no data in it: neutral, never "failed"
+
+
+def _cap1(t: str) -> str:
+    return t[:1].upper() + t[1:]
+
+
+def _corescope_summary(kind: str, ctx: dict
+                       ) -> tuple[str, str, list[tuple[str, str, str]]]:
+    """(reply, takeaway, learned [(topic, key, text)]) for one CoreScope answer; every number
+    comes from the validated context, never text from the server. An answer with nothing in
+    it reads as neutral ("nothing on record"): CoreScope simply has no such data."""
+    def nothing(what: str) -> tuple[str, str, list]:
+        return _NOTHING, "CoreScope has " + what, []
+
+    def one(t: str, topic: str, key: str) -> tuple[str, str, list]:
+        return t, _cap1(t), [(topic, key, "CoreScope: " + t)]
+
     if kind == "health":
         obs = ctx.get("observers")
         if obs is None:
-            return "no observer data", "No observer data", None
+            return nothing("no observer record for it")
         t = _fmt_n(len(obs), "observer hears", "observers hear") + " it directly"
-        return _fmt_n(len(obs), "direct observer", "direct observers"), t[:1].upper() + t[1:], \
-            ("links", "cs.observers", "CoreScope: " + t)
+        return _fmt_n(len(obs), "direct observer", "direct observers"), _cap1(t), \
+            [("links", "cs.observers", "CoreScope: " + t)]
     if kind == "reach":
         links = ctx.get("links")
         if links is None:
-            return "no link data", "No link data", None
-        t = "%s in 7 days, %d both ways" % (_fmt_n(links["total"], "link", "links"),
-                                           links["bidirectional"])
-        return t, t[:1].upper() + t[1:], ("links", "cs.links", "CoreScope: " + t)
+            return nothing("no link record for it")
+        return one("%s in 7 days, %d both ways" % (_fmt_n(links["total"], "link", "links"),
+                                                   links["bidirectional"]), "links", "cs.links")
     if kind == "neighbors":
         nb = ctx.get("neighbours")
         if nb is None:
-            return "no neighbour data", "No neighbour data", None
-        t = _fmt_n(len(nb), "neighbour", "neighbours") + " seen in packet paths"
-        return t, t[:1].upper() + t[1:], ("links", "cs.neighbours", "CoreScope: " + t)
+            return nothing("no neighbour record for it")
+        return one(_fmt_n(len(nb), "neighbour", "neighbours") + " seen in packet paths",
+                   "links", "cs.neighbours")
     if kind == "analytics":
+        heard = describe_heard_by(ctx)
         tr = ctx.get("heard_trend")
-        if tr is None:
-            return "no heard-by data", "No heard-by data", None
-        t = "heard at %+.1f dB lately, %+.1f dB before" % (tr["recent_median_snr_db"],
-                                                        tr["earlier_median_snr_db"])
-        return t, t[:1].upper() + t[1:], ("links", "cs.trend", "CoreScope: " + t)
+        trend = None if tr is None else "heard at %+.1f dB lately, %+.1f dB before" % (
+            tr["recent_median_snr_db"], tr["earlier_median_snr_db"])
+        if heard is None and trend is None:
+            return nothing("no heard-by record for it (no observer has logged it)")
+        learned = []
+        if heard is not None:
+            learned.append(("links", "cs.heard_by", "CoreScope: " + heard))
+        if trend is not None:
+            learned.append(("links", "cs.trend", "CoreScope: " + trend))
+        reply = heard or trend
+        takeaway = "; ".join(t for t in (heard, trend) if t)
+        return reply, _cap1(takeaway), learned
     if kind == "observer_metrics":
         pts = ctx.get("noise_history")
         if not pts:
-            return "no noise history", "No noise history (it may not report as an observer)", None
+            return nothing("no noise history for it (it doesn't report as an observer)")
         med = sorted(p["dbm"] for p in pts)[len(pts) // 2]
-        t = "noise about %d dBm over %s" % (round(med), _fmt_n(len(pts), "hour", "hours"))
-        return t, t[:1].upper() + t[1:], ("radio", "cs.noise", "CoreScope: " + t)
+        return one("noise about %d dBm over %s" % (round(med), _fmt_n(len(pts), "hour", "hours")),
+                   "radio", "cs.noise")
     if kind == "battery":
         pts = ctx.get("battery")
         if not pts:
-            return "no battery history", "No battery history", None
-        t = "battery %.2f V at the last of %s" % (pts[-1]["mv"] / 1000,
-                                                  _fmt_n(len(pts), "reading", "readings"))
-        return t, t[:1].upper() + t[1:], ("power_clock", "cs.battery", "CoreScope: " + t)
+            return nothing("no battery history for it")
+        return one("battery %.2f V at the last of %s" % (
+            pts[-1]["mv"] / 1000, _fmt_n(len(pts), "reading", "readings")),
+            "power_clock", "cs.battery")
     if kind == "clock_skew":
         clk = ctx.get("clock")
         drift = clk.get("drift_s_per_day") if clk else None
         if drift is None:
-            return "no clock data", "No clock data", None
-        t = "clock drifts %+.0f s a day" % drift
-        return t, t[:1].upper() + t[1:], ("power_clock", "cs.clock", "CoreScope: " + t)
+            return nothing("no clock record for it")
+        return one("clock drifts %+.0f s a day" % drift, "power_clock", "cs.clock")
     if kind == "node":
         relay = ctx.get("relay")
         count = relay.get("count_24h") if relay else None
         if count is None:
-            return "node record", "No relay count", None
-        t = "relayed %s in 24 h" % _fmt_n(count, "packet", "packets")
-        return t, t[:1].upper() + t[1:], ("traffic", "cs.relay", "CoreScope: " + t)
-    return "answered", "Answered", None
+            return nothing("no relay count for it")
+        return one("relayed %s in 24 h" % _fmt_n(count, "packet", "packets"),
+                   "traffic", "cs.relay")
+    return "answered", "Answered", []
 
 
 def _counts(report: dict) -> dict[str, int]:
@@ -309,7 +331,11 @@ class Service:
         self.context_cfg: dict[str, Any] = self._parse_context(None, [])
         self._corescope: Optional[CoreScope] = None
         self._meshlens_status: Optional[dict] = None
-        self._prepared: dict[str, tuple[float, str]] = {}   # pubkey -> (when, name)
+        # pubkey -> (when, name, zero_hop): zero_hop is the companion's route as Advisor read
+        # it at prepare, never anything the page said.
+        self._prepared: dict[str, tuple[float, str, bool]] = {}
+        # pubkey -> when the service last read a zero-hop route to it (limits.zero_hop).
+        self._zero_hop: dict[str, float] = {}
         # Unanswered mesh requests per target (monotonic), from every closed session. A
         # previous run may have left requests in flight, so start counts as one for all.
         self._unanswered: dict[str, float] = {}
@@ -833,7 +859,6 @@ class Service:
         host, port = self._companion_target()
         if self._review_active():
             raise Refused("A review is running. Wait for it to finish, or cancel it.")
-        self._check_limits(pubkey)
         try:
             await asyncio.wait_for(self._companion_lock.acquire(), C.PREPARE_LOCK_WAIT_S)
         except asyncio.TimeoutError:
@@ -845,6 +870,13 @@ class Service:
             comp = self._companion(host, port, 0)      # prepare sends nothing over the mesh
             try:
                 await self._open(comp)
+                # The limits are checked only once the companion's own route is known (a
+                # local read): a zero-hop target is exempt from the per-repeater wait and
+                # the hourly cap. Checked before the contact is added, so a refused prepare
+                # changes nothing.
+                zero_hop = await self._read_zero_hop(comp, pubkey)
+                if not zero_hop:
+                    self._check_limits(pubkey)
                 await comp.ensure_contact(pubkey, name)
             except CompanionError as exc:
                 raise Refused("Couldn't use Advisor's companion: "
@@ -869,7 +901,7 @@ class Service:
                 raise Refused("Advisor couldn't write its list of repeaters to remove its"
                               " access from (revoke.json), so logging in isn't safe.") from None
             self._faults.pop("ledger", None)
-            self._prepared[pubkey] = (self._clock(), name)
+            self._prepared[pubkey] = (self._clock(), name, zero_hop)
             await self._refresh_pending()
         finally:
             self._companion_lock.release()
@@ -889,15 +921,19 @@ class Service:
         if "ledger" in self._faults:
             raise Refused("Advisor's list of repeaters to remove its access from (revoke.json)"
                           " can't be used. Fix it first.")
-        self._check_limits(pubkey)
+        # A zero-hop target (as read at prepare) is exempt from the limits; whether this
+        # review counts is decided once its own session has read the route again
+        # (_review_run). Any other target is checked and counted now, as always.
+        exempt = prepared[2]
+        if not exempt:
+            self._check_limits(pubkey)
         host, port = self._companion_target()
         del self._prepared[pubkey]
         name = prepared[1]
         rid = "r-%013d-%s" % (int(now * 1000),
                               "".join(secrets.choice(_ID_CHARS) for _ in range(6)))
-        self._review_starts.append(now)
-        self._last_start[pubkey] = now
-        self._save_state()
+        if not exempt:
+            self._count_review(pubkey, now)
         self._cancel = asyncio.Event()
         self._log = _LiveLog(self._publish)
         self._review_comps = []
@@ -910,7 +946,8 @@ class Service:
         # next one.
         context = json.loads(json.dumps(self.context_cfg))
         self._review_task = self._spawn(self._review_run(
-            rid, pubkey, name, window_s, role, fw_level, host, port, now, context, self._log))
+            rid, pubkey, name, window_s, role, fw_level, host, port, now, context, self._log,
+            counted=not exempt))
         logger.info("review %s started (window %d s, role %s)", rid, window_s, role)
         self.write_runtime()
         return {"started": True, "review_id": rid}
@@ -983,6 +1020,32 @@ class Service:
         self._review_starts = [t for t in self._review_starts if -hour < now - t < hour]
         gap = contracts.MIN_SECONDS_BETWEEN_SAME_TARGET
         self._last_start = {pk: t for pk, t in self._last_start.items() if -gap < now - t < gap}
+        valid = contracts.PREPARE_VALID_S
+        self._zero_hop = {pk: t for pk, t in self._zero_hop.items() if 0 <= now - t <= valid}
+
+    def _count_review(self, pubkey: str, started_at: float) -> None:
+        """Record a review start against the A12 limits (per repeater and per hour)."""
+        self._review_starts.append(started_at)
+        self._last_start[pubkey] = started_at
+        self._save_state()
+
+    async def _read_zero_hop(self, comp: AdvisorCompanion, pubkey: str) -> bool:
+        """Whether the companion's stored route to ``pubkey`` is direct with no relays (a
+        local read, no airtime). Remembered for limits.zero_hop. A failed read is an unknown
+        route (False); a hijacked companion still raises."""
+        try:
+            route = await comp.contact_route(pubkey)
+        except Hijacked:
+            raise
+        except CompanionError as exc:
+            logger.info("route read failed (%s); counting the review", type(exc).__name__)
+            route = None
+        zero_hop = route_is_zero_hop(route)
+        if zero_hop:
+            self._zero_hop[pubkey] = self._clock()
+        else:
+            self._zero_hop.pop(pubkey, None)
+        return zero_hop
 
     def _check_limits(self, pubkey: str) -> None:
         now = self._clock()
@@ -1001,7 +1064,8 @@ class Service:
         gap = contracts.MIN_SECONDS_BETWEEN_SAME_TARGET
         return {"reviews_last_hour": len(self._review_starts),
                 "max_per_hour": contracts.MAX_REVIEWS_PER_HOUR,
-                "next_allowed": {pk: t + gap for pk, t in self._last_start.items()}}
+                "next_allowed": {pk: t + gap for pk, t in self._last_start.items()},
+                "zero_hop": {pk: True for pk in self._zero_hop}}
 
     # ---------------------------------------------------------------- the review
 
@@ -1013,7 +1077,7 @@ class Service:
 
     def _recently_prepared(self) -> set[str]:
         now = self._clock()
-        return {pk for pk, (t, _) in self._prepared.items()
+        return {pk for pk, (t, _, _) in self._prepared.items()
                 if 0 <= now - t <= contracts.PREPARE_VALID_S}
 
     @staticmethod
@@ -1060,8 +1124,19 @@ class Service:
 
     async def _review_run(self, rid: str, pubkey: str, name: str, window_s: int, role: str,
                           fw_level: Optional[int], host: str, port: int,
-                          started_at: float, context: dict[str, Any], log: _LiveLog) -> None:
+                          started_at: float, context: dict[str, Any], log: _LiveLog, *,
+                          counted: bool = True) -> None:
         cancel = self._cancel
+        # A zero-hop review (exempt at prepare) is counted against the A12 limits unless its
+        # own session reads the route as still zero-hop before the first mesh request; any
+        # path that never gets that far counts it.
+        decided = [counted]
+
+        def count(zero_hop: bool) -> None:
+            if not decided[0]:
+                decided[0] = True
+                if not zero_hop:
+                    self._count_review(pubkey, started_at)
         self._window_s = window_s
         snapshot: Optional[dict] = None
         facts: Optional[dict] = None
@@ -1103,6 +1178,16 @@ class Service:
                                                - C.REVOKE_RESERVE)
                         self._review_comps.append(comp)
                         session = comp
+                        if not decided[0]:
+                            # collect() opens the session and adds the contact, then logs in:
+                            # the route is read between the two, before anything is sent.
+                            ensure_contact = comp.ensure_contact
+
+                            async def ensure_then_count(pk: str, nm: str) -> None:
+                                await ensure_contact(pk, nm)
+                                count(await self._read_zero_hop(session, pk))
+
+                            comp.ensure_contact = ensure_then_count  # type: ignore[method-assign]
                         # The start login is the session's first request: its "not admin" is
                         # trustworthy if nothing to this repeater went unanswered before it.
                         quiet = self._quiet_at(None, pubkey) <= time.monotonic()
@@ -1135,6 +1220,7 @@ class Service:
                     logger.exception("review %s failed", rid)
                     outcome, error = "failed", "unexpected error"
                 finally:
+                    count(False)        # the session never read the route: it counts
                     # A1: on every path, the last thing on the mesh is the self-revoke.
                     try:
                         self._close_open_phases(log, error or (
@@ -1190,6 +1276,7 @@ class Service:
             logger.exception("review %s failed", rid)
             self.review.update(state="failed", error="unexpected error", eta_s=None)
         finally:
+            count(False)
             if cs_task is not None and not cs_task.done():
                 cs_task.cancel()
             self.write_runtime()
@@ -1265,15 +1352,17 @@ class Service:
         client.begin_review()
         sources["corescope"] = _source("used", "asking", None, client.instance)
         task = asyncio.get_running_loop().create_task(
-            self._corescope_run(client, pubkey, log, sources, raw))
+            self._corescope_run(client, pubkey, log, sources, raw, deadline))
         return task, deadline
 
     async def _corescope_run(self, client: CoreScope, pubkey: str, log: _LiveLog,
-                             sources: dict[str, dict], raw: dict[str, Optional[dict]]) -> None:
+                             sources: dict[str, dict], raw: dict[str, Optional[dict]],
+                             deadline: float) -> None:
         """The review's CoreScope lookups, in priority order, within the wall budget."""
         try:
-            await asyncio.wait_for(self._corescope_fetch(client, pubkey, log, sources, raw),
-                                   contracts.CORESCOPE_REVIEW_BUDGET_S)
+            await asyncio.wait_for(
+                self._corescope_fetch(client, pubkey, log, sources, raw, deadline),
+                max(0.0, deadline - time.monotonic()))
         except asyncio.TimeoutError:
             self._corescope_gave_up(log, sources, client.instance)
         except Exception as exc:        # C5: never fails the review
@@ -1281,53 +1370,73 @@ class Service:
             self._corescope_gave_up(log, sources, client.instance, "connect")
 
     async def _corescope_fetch(self, client: CoreScope, pubkey: str, log: _LiveLog,
-                               sources: dict[str, dict], raw: dict[str, Optional[dict]]) -> None:
+                               sources: dict[str, dict], raw: dict[str, Optional[dict]],
+                               deadline: float) -> None:
         instance = client.instance
         failure: Optional[str] = None
         not_found = False
         history = 0
+        stop = False
         for kind in contracts.CORESCOPE_REVIEW_ORDER:
+            if stop:
+                break
             phase = "history" if kind in _HISTORY_KINDS else "neighbours"
             if phase == "history" and log.phase_state("history") == "todo":
                 log.phase("history", "running")
             text = "corescope." + kind
-            seq = log.start(phase, text, "corescope", step_text(text, "title"),
-                            why=step_text(text, "why"),
-                            request="GET " + path_for(kind, pubkey), instance=instance)
-            try:
-                body = await client.fetch(kind, pubkey, bucket="review")
-            except CoreScopeError as exc:
-                if exc.category == "budget":
-                    log.finish(seq, "skipped", reply="call budget used up",
-                               takeaway="Not asked: CoreScope's call budget is used up")
-                    failure = failure or ("budget" if not raw else None)
+            attempt = 0
+            while True:
+                title = step_text(text, "title")
+                if attempt:
+                    title += " (retry %d of %d)" % (attempt, contracts.CORESCOPE_RETRIES)
+                seq = log.start(phase, text, "corescope", title, why=step_text(text, "why"),
+                                request="GET " + path_for(kind, pubkey), instance=instance)
+                try:
+                    body = await client.fetch(kind, pubkey, bucket="review")
+                except CoreScopeError as exc:
+                    category = exc.category
+                    if category == "budget":
+                        # Enough asked for this review (or this hour): not a failure.
+                        log.finish(seq, "skipped", reply="not needed")
+                        failure = failure or ("budget" if not raw else None)
+                        stop = True
+                        break
+                    delay = contracts.CORESCOPE_RETRY_BASE_S * 2 ** attempt
+                    if self._corescope_may_retry(client, category, attempt, delay, deadline):
+                        log.finish(seq, "retrying", reply="no answer (%s), retrying in %s s"
+                                   % (category, ("%g" % delay)))
+                        await asyncio.sleep(delay)
+                        attempt += 1
+                        continue
+                    log.finish(seq, "failed", reply=category)
+                    failure = category
+                    # A server that can't be reached even after its retries is unusable;
+                    # a slow or failing endpoint only costs that lookup.
+                    stop = category in contracts.CORESCOPE_FATAL
                     break
-                log.finish(seq, "failed", reply=exc.category)
-                failure = exc.category
-                if exc.category in contracts.CORESCOPE_FATAL:
+                if body is None:
+                    if not raw:     # the first answer is a 404: it doesn't know the repeater
+                        log.finish(seq, "answered", reply="not found (404)",
+                                   takeaway="CoreScope doesn't know this repeater")
+                        not_found = stop = True
+                        break
+                    log.finish(seq, "answered", reply=_NOTHING,
+                               takeaway="CoreScope has nothing on record for this")
                     break
-                continue
-            if body is None:
-                if not raw:         # the first answer is a 404: it doesn't know the repeater
-                    log.finish(seq, "answered", reply="not found (404)",
-                               takeaway="CoreScope doesn't know this repeater")
-                    not_found = True
-                    break
-                log.finish(seq, "answered", reply="no data (404)", takeaway="No data")
-                continue
-            raw[kind] = body
-            if phase == "history":
-                history += 1
-            try:
-                reply, takeaway, learned = _corescope_summary(kind, to_context(instance,
-                                                                                {kind: body}))
-            except Exception:
-                reply, takeaway, learned = "answered", "Answered", None
-            log.finish(seq, "answered", reply=reply,
-                       takeaway=step_text(text, "takeaway", what=takeaway),
-                       topic=learned[0] if learned else None)
-            if learned:
-                log.learn(learned[0], learned[2], ["corescope"], key=learned[1])
+                raw[kind] = body
+                if phase == "history":
+                    history += 1
+                try:
+                    reply, takeaway, learned = _corescope_summary(
+                        kind, to_context(instance, {kind: body}))
+                except Exception:
+                    reply, takeaway, learned = "answered", "Answered", []
+                log.finish(seq, "answered", reply=reply,
+                           takeaway=step_text(text, "takeaway", what=takeaway),
+                           topic=learned[0][0] if learned else None)
+                for topic, key, item in learned:
+                    log.learn(topic, item, ["corescope"], key=key)
+                break
         if not_found:
             sources["corescope"] = _source("not_found", "doesn't know this repeater", None,
                                            instance)
@@ -1348,6 +1457,17 @@ class Service:
                       else "CoreScope didn't answer its history questions" if failure
                       else "no history asked"))
         self._publish()
+
+    @staticmethod
+    def _corescope_may_retry(client: CoreScope, category: str, attempt: int, delay: float,
+                             deadline: float) -> bool:
+        """Retry a failed lookup only for a retryable category, at most CORESCOPE_RETRIES
+        times, when the wall budget leaves room for the wait and a whole call, and the call
+        budgets leave room for one more (every attempt is charged)."""
+        return (category in contracts.CORESCOPE_RETRYABLE
+                and attempt < contracts.CORESCOPE_RETRIES
+                and deadline - time.monotonic() >= delay + contracts.CORESCOPE_TIMEOUT_S
+                and client.budget_left("review") > 0)
 
     def _corescope_gave_up(self, log: _LiveLog, sources: dict[str, dict], instance: str,
                            category: str = "timeout") -> None:

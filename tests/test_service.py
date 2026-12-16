@@ -157,7 +157,8 @@ def test_defaults_without_config(openhop):
     assert rt["companion"] == {"state": "unset", "error": None, "name": "", "port": 0}
     assert rt["advisor_key"] is None and rt["ledger"] == {"pending": []}
     assert rt["pins"] == {} and rt["review"]["state"] == "idle"
-    assert rt["limits"] == {"reviews_last_hour": 0, "max_per_hour": 6, "next_allowed": {}}
+    assert rt["limits"] == {"reviews_last_hour": 0, "max_per_hour": 6, "next_allowed": {},
+                            "zero_hop": {}}
     assert {"version", "updated_at", "problems", "manager", "mailbox"} <= set(rt)
 
 
@@ -645,7 +646,7 @@ def test_a12_seventh_review_in_an_hour_is_refused(openhop):
         result = await cmd(service, "prepare", {"pubkey": T, "name": "Hilltop", "admin": False})
         assert result["ok"] is False and "6 reviews" in result["error"]
         # prepared earlier, the review itself is refused too
-        service._prepared[T] = (NOW, "Hilltop")
+        service._prepared[T] = (NOW, "Hilltop", False)
         result = await cmd(service, "review", {"pubkey": T, "window_s": 60, "role": "guest",
                                                "fw_level": None})
         assert result["ok"] is False and "6 reviews" in result["error"]
@@ -1200,14 +1201,17 @@ class FixtureScope(CoreScope):
     """CoreScope answering from the recorded fixtures, with the real budgets and cache."""
     calls: list = []
     missing: set = set()            # kinds answered with a 404
-    failing: dict = {}              # kind -> CoreScopeError category
+    failing: dict = {}              # kind -> category (every call) or [category] (one per call)
 
     async def fetch(self, kind, key, *, bucket):
         self._charge(bucket)
         FixtureScope.calls.append(kind)
         await asyncio.sleep(0.01)
-        if kind in FixtureScope.failing:
-            raise CoreScopeError(FixtureScope.failing[kind])
+        fail = FixtureScope.failing.get(kind)
+        if isinstance(fail, list):
+            fail = fail.pop(0) if fail else None
+        if fail:
+            raise CoreScopeError(fail)
         if kind in FixtureScope.missing:
             return None
         return json.loads((CS_FIXTURES / (kind + ".json")).read_text())
@@ -1219,6 +1223,8 @@ class FixtureScope(CoreScope):
 
 @pytest.fixture
 def fixture_scope(monkeypatch):
+    # Retries wait 0.5 s, then 1 s; the tests that check those numbers set them back.
+    monkeypatch.setattr(contracts, "CORESCOPE_RETRY_BASE_S", 0.01)
     FixtureScope.calls = []
     FixtureScope.missing = set()
     FixtureScope.failing = {}
@@ -1308,16 +1314,20 @@ def test_full_admin_review_with_meshlens_and_corescope(openhop, fixture_scope, c
         assert rt["phases"]["cleanup"]["result"] == "access removed and confirmed"
         assert rt["sources"]["meshlens"]["state"] == "used"
         cs = rt["sources"]["corescope"]
-        assert (cs["state"], cs["instance"], cs["detail"]) == ("used", "scope.txme.sh",
-                                                               "6 answers")
+        order = contracts.CORESCOPE_REVIEW_ORDER
+        asked = min(len(order), contracts.CORESCOPE_PER_REVIEW)
+        skipped = 1 if asked < len(order) else 0
+        assert (cs["state"], cs["instance"], cs["detail"]) == (
+            "used", "scope.txme.sh", "%d answers" % asked)
         by_source = {}
         for e in rt["events"]:
             by_source.setdefault(e["source"], []).append(e)
-        # in priority order until the per-review budget (6) says no
+        # in priority order until the per-review budget says no (if it does)
         assert [e["step"] for e in by_source["corescope"]] == [
-            "corescope." + k for k in contracts.CORESCOPE_REVIEW_ORDER[:7]]
-        assert [e["state"] for e in by_source["corescope"]] == ["answered"] * 6 + ["skipped"]
-        assert fixture_scope.calls == list(contracts.CORESCOPE_REVIEW_ORDER[:6])
+            "corescope." + k for k in order[:asked + skipped]]
+        assert [e["state"] for e in by_source["corescope"]] == (
+            ["answered"] * asked + ["skipped"] * skipped)
+        assert fixture_scope.calls == list(order[:asked])
         health = by_source["corescope"][0]
         assert health["request"] == "GET /api/nodes/a0a1a2…/health"
         assert [e["step"] for e in by_source["meshlens"]] == ["meshlens"]
@@ -1673,9 +1683,13 @@ def test_corescope_review_calls_count_against_the_shared_budget(openhop, fixture
         await review(service, admin=True)
         assert (await wait_review(service))["state"] == "done"
         saved = json.loads((openhop.data / C.STATE_FILE).read_text())
-        assert len(saved["corescope_calls"]["review"]) == len(fixture_scope.calls) == 6
-        assert service._cs_budget.left("review") == 6           # a new review: 24 left
-        assert service._cs_budget.left("review", 6) == 0
+        per_review = contracts.CORESCOPE_PER_REVIEW
+        asked = min(len(contracts.CORESCOPE_REVIEW_ORDER), per_review)
+        assert len(saved["corescope_calls"]["review"]) == len(fixture_scope.calls) == asked
+        # a new review may make its full per-review count, within what is left of the hour
+        hour_left = contracts.CORESCOPE_PER_HOUR - asked
+        assert service._cs_budget.left("review") == min(per_review, hour_left)
+        assert service._cs_budget.left("review", per_review) == 0
     with_fake(t, openhop, admin=True, context=CS_ON)
 
 
@@ -1851,13 +1865,14 @@ def test_one_slow_corescope_endpoint_doesnt_stop_the_rest(openhop, fixture_scope
     """Live test 2026-12-16: scope.txme.sh's /reach timed out and every later lookup was
     skipped. A timeout on one endpoint moves on; only server-wide failures stop."""
     fixture_scope.failing = {"health": "timeout"}
+    tries = 1 + contracts.CORESCOPE_RETRIES
 
     async def t(service, fake, rep):
         await review(service)
         await wait_review(service)
         rt = runtime(openhop)["review"]
-        assert fixture_scope.calls[:4] == ["health", "neighbors", "analytics",
-                                           "observer_metrics"]
+        assert fixture_scope.calls[:tries + 3] == ["health"] * tries + [
+            "neighbors", "analytics", "observer_metrics"]
         assert rt["sources"]["corescope"]["state"] == "used"
         assert rt["phases"]["history"]["state"] == "done"
     with_fake(t, openhop, context=CS_ON)
@@ -1870,7 +1885,313 @@ def test_a_server_wide_corescope_failure_stops_asking(openhop, fixture_scope):
         await review(service)
         await wait_review(service)
         rt = runtime(openhop)["review"]
-        assert fixture_scope.calls == ["health"]
+        # retried (a refused connection may be a blip), then the server is given up on
+        assert fixture_scope.calls == ["health"] * (1 + contracts.CORESCOPE_RETRIES)
         assert rt["sources"]["corescope"]["state"] == "unreachable"
         assert rt["phases"]["history"]["state"] == "skipped"
+    with_fake(t, openhop, context=CS_ON)
+
+
+# --------------------------------------------------------------------------------------
+# 0.0.4-beta: zero-hop exemption (A12), CoreScope retries, neutral wording
+# --------------------------------------------------------------------------------------
+
+ZERO_HOP, ONE_HOP, UNKNOWN = 0x00, 0x01, 0xFF      # out_path_len as the companion stores it
+
+
+def full_hour(openhop, n=contracts.MAX_REVIEWS_PER_HOUR):
+    (openhop.data / "state.json").write_text(json.dumps({
+        "schema": 1, "advisor_key": None,
+        "review_starts": [NOW - 3000 + i * 60 for i in range(n)], "last_start": {}}))
+
+
+def test_zero_hop_target_is_exempt_from_the_wait_and_the_hourly_cap(openhop):
+    full_hour(openhop)          # the hourly cap is already reached
+    clock = Clock()
+
+    async def t(service, fake, rep):
+        fake.set_route(TARGET, ZERO_HOP)
+        before = runtime(openhop)["limits"]
+        assert before["reviews_last_hour"] == contracts.MAX_REVIEWS_PER_HOUR
+        await review(service)
+        assert (await wait_review(service))["state"] == "done"
+        limits = runtime(openhop)["limits"]
+        assert limits["reviews_last_hour"] == contracts.MAX_REVIEWS_PER_HOUR
+        assert limits["next_allowed"] == {} and limits["zero_hop"] == {T: True}
+        clock.now += 60                 # well inside the 10-minute wait
+        await review(service)
+        assert (await wait_review(service))["state"] == "done"
+        limits = runtime(openhop)["limits"]
+        assert limits["reviews_last_hour"] == contracts.MAX_REVIEWS_PER_HOUR
+        assert limits["next_allowed"] == {} and limits["zero_hop"] == {T: True}
+        saved = json.loads((openhop.data / C.STATE_FILE).read_text())
+        assert saved["last_start"] == {}
+        assert saved["review_starts"] == [NOW - 3000 + i * 60 for i in range(6)]
+        # limits.zero_hop only covers a recent read
+        clock.now += contracts.PREPARE_VALID_S + 1
+        assert service.limits_payload()["zero_hop"] == {}
+    with_fake(t, openhop, clock=clock)
+
+
+@pytest.mark.parametrize("route", [UNKNOWN, ONE_HOP])
+def test_a_target_not_zero_hop_is_limited_as_before(openhop, route):
+    clock = Clock()
+
+    async def t(service, fake, rep):
+        fake.set_route(TARGET, route)
+        await review(service)
+        assert (await wait_review(service))["state"] == "done"
+        limits = runtime(openhop)["limits"]
+        assert limits["reviews_last_hour"] == 1 and list(limits["next_allowed"]) == [T]
+        assert limits["zero_hop"] == {}
+        clock.now += 60
+        result = await cmd(service, "prepare", {"pubkey": T, "name": "Hilltop", "admin": False})
+        assert result["ok"] is False and "10 minutes" in result["error"]
+    with_fake(t, openhop, clock=clock)
+
+
+def test_an_unknown_route_in_a_full_hour_is_refused_before_the_contact_is_added(openhop):
+    full_hour(openhop)
+
+    async def t(service, fake, rep):
+        result = await cmd(service, "prepare", {"pubkey": T, "name": "Hilltop", "admin": False})
+        assert result["ok"] is False and "6 reviews" in result["error"]
+        assert fake.mesh_frames() == []
+        assert fc.ADD_CONTACT not in fake.codes()       # a refused prepare changes nothing
+    with_fake(t, openhop)
+
+
+def test_a_route_that_stops_being_zero_hop_before_the_review_counts(openhop):
+    async def t(service, fake, rep):
+        fake.set_route(TARGET, ZERO_HOP)
+        await ok(service, "prepare", {"pubkey": T, "name": "Hilltop", "admin": False})
+        assert runtime(openhop)["limits"]["zero_hop"] == {T: True}
+        fake.set_route(TARGET, ONE_HOP)         # openHop learned a relayed path meanwhile
+        await ok(service, "review", {"pubkey": T, "window_s": 60, "role": "guest",
+                                     "fw_level": 1})
+        assert (await wait_review(service))["state"] == "done"
+        limits = runtime(openhop)["limits"]
+        assert limits["reviews_last_hour"] == 1 and limits["next_allowed"] == {
+            T: NOW + contracts.MIN_SECONDS_BETWEEN_SAME_TARGET}
+        assert limits["zero_hop"] == {}
+    with_fake(t, openhop)
+
+
+def test_a_zero_hop_review_whose_session_fails_still_counts(openhop, monkeypatch):
+    async def t(service, fake, rep):
+        fake.set_route(TARGET, ZERO_HOP)
+        await ok(service, "prepare", {"pubkey": T, "name": "Hilltop", "admin": False})
+
+        async def broken(self):
+            raise service_mod.CompanionError("could not connect to the companion")
+        monkeypatch.setattr(AdvisorCompanion, "open", broken)
+        await ok(service, "review", {"pubkey": T, "window_s": 60, "role": "guest",
+                                     "fw_level": 1})
+        assert (await wait_review(service))["state"] == "failed"
+        assert runtime(openhop)["limits"]["reviews_last_hour"] == 1
+    with_fake(t, openhop)
+
+
+@pytest.mark.parametrize("action, args", [
+    ("prepare", {"pubkey": T, "name": "Hilltop", "admin": False, "zero_hop": True}),
+    ("review", {"pubkey": T, "window_s": 60, "role": "guest", "fw_level": 1,
+                "zero_hop": True}),
+    ("review", {"pubkey": T, "window_s": 60, "role": "guest", "fw_level": 1, "hops": 0}),
+])
+def test_the_page_cannot_claim_zero_hop(openhop, action, args):
+    assert "zero_hop" not in service_mod._ACTION_ARGS[action]
+    full_hour(openhop)
+
+    async def t(service, fake, rep):
+        result = await cmd(service, action, args)
+        assert result["ok"] is False and "unknown args" in result["error"]
+        assert runtime(openhop)["limits"]["zero_hop"] == {}
+    with_fake(t, openhop)
+
+
+def cs_events(rt, kind=None):
+    return [e for e in rt["events"] if e["source"] == "corescope"
+            and (kind is None or e["step"] == "corescope." + kind)]
+
+
+def test_corescope_timeout_is_retried_then_answered(openhop, fixture_scope, monkeypatch):
+    monkeypatch.setattr(contracts, "CORESCOPE_RETRY_BASE_S", 0.5)     # the real waits
+    fixture_scope.failing = {"analytics": ["timeout", "timeout"]}
+
+    async def t(service, fake, rep):
+        await review(service)
+        await wait_review(service)
+        rt = runtime(openhop)["review"]
+        check_event_log(rt)
+        title = collect_mod.step_text("corescope.analytics", "title")
+        got = [(e["title"], e["state"], e["reply"]) for e in cs_events(rt, "analytics")]
+        assert got[:2] == [
+            (title, "retrying", "no answer (timeout), retrying in 0.5 s"),
+            (title + " (retry 1 of 2)", "retrying", "no answer (timeout), retrying in 1 s")]
+        assert got[2][:2] == (title + " (retry 2 of 2)", "answered")
+        assert fixture_scope.calls.count("analytics") == 3
+        assert rt["sources"]["corescope"]["state"] == "used"
+        snap = json.loads(service.store._db.execute(
+            "SELECT snapshot_json FROM reviews").fetchone()[0])
+        assert snap["context"]["corescope"]["heard_by"]        # the data is used
+    with_fake(t, openhop, context=CS_ON)
+
+
+def test_corescope_server_error_is_retried_then_moves_on(openhop, fixture_scope):
+    fixture_scope.failing = {"health": "server_error"}
+
+    async def t(service, fake, rep):
+        await review(service)
+        await wait_review(service)
+        rt = runtime(openhop)["review"]
+        check_event_log(rt)
+        assert [e["state"] for e in cs_events(rt, "health")] == [
+            "retrying"] * contracts.CORESCOPE_RETRIES + ["failed"]
+        assert cs_events(rt, "health")[-1]["reply"] == "server_error"
+        assert fixture_scope.calls[:4] == ["health"] * 3 + ["neighbors"]
+        assert rt["sources"]["corescope"]["state"] == "used"
+    with_fake(t, openhop, context=CS_ON)
+
+
+@pytest.mark.parametrize("category", ["tls", "not_public", "invalid_url"])
+def test_corescope_fatal_categories_are_not_retried(openhop, fixture_scope, category):
+    fixture_scope.failing = {"health": category}
+
+    async def t(service, fake, rep):
+        await review(service)
+        await wait_review(service)
+        rt = runtime(openhop)["review"]
+        assert fixture_scope.calls == ["health"]
+        assert [e["state"] for e in cs_events(rt)] == ["failed"]
+        assert rt["sources"]["corescope"] == {**rt["sources"]["corescope"],
+                                              "state": "unreachable", "detail": category}
+    with_fake(t, openhop, context=CS_ON)
+
+
+def test_corescope_connect_failing_every_retry_stops_asking(openhop, fixture_scope):
+    fixture_scope.failing = {"health": "connect"}
+
+    async def t(service, fake, rep):
+        await review(service)
+        await wait_review(service)
+        rt = runtime(openhop)["review"]
+        assert [e["state"] for e in cs_events(rt)] == ["retrying", "retrying", "failed"]
+        assert fixture_scope.calls == ["health"] * 3
+        assert rt["sources"]["corescope"]["detail"] == "connect"
+    with_fake(t, openhop, context=CS_ON)
+
+
+def test_corescope_retries_stay_inside_the_wall_budget(openhop, fixture_scope, monkeypatch):
+    # budget 1 s; a call may take 0.4 s: after the first failure (~0.01 s) a 0.3 s wait fits,
+    # after the second (~0.32 s) a 0.6 s wait plus a call doesn't.
+    monkeypatch.setattr(contracts, "CORESCOPE_REVIEW_BUDGET_S", 1.0)
+    monkeypatch.setattr(contracts, "CORESCOPE_TIMEOUT_S", 0.4)
+    monkeypatch.setattr(contracts, "CORESCOPE_RETRY_BASE_S", 0.3)
+    fixture_scope.failing = {"health": "connect"}
+
+    async def t(service, fake, rep):
+        started = time.monotonic()
+        await review(service)
+        await wait_review(service)
+        rt = runtime(openhop)["review"]
+        assert fixture_scope.calls == ["health"] * 2
+        assert [e["state"] for e in cs_events(rt)] == ["retrying", "failed"]
+        assert time.monotonic() - started < 1.0 + 3.0
+    with_fake(t, openhop, context=CS_ON)
+
+
+def test_corescope_retries_charge_the_budget_and_stop_when_it_is_spent(openhop, fixture_scope,
+                                                                       monkeypatch):
+    import advisor.corescope as cs_mod
+    monkeypatch.setattr(cs_mod, "CORESCOPE_PER_REVIEW", 2)
+    fixture_scope.failing = {"health": "timeout"}
+
+    async def t(service, fake, rep):
+        await review(service)
+        await wait_review(service)
+        rt = runtime(openhop)["review"]
+        # attempt 1 fails, the retry is charged, then no budget is left for a second retry
+        assert fixture_scope.calls == ["health"] * 2
+        assert [e["state"] for e in cs_events(rt)] == ["retrying", "failed", "skipped"]
+        skipped = cs_events(rt)[-1]
+        assert (skipped["step"], skipped["reply"], skipped["takeaway"]) == (
+            "corescope.neighbors", "not needed", None)
+    with_fake(t, openhop, context=CS_ON)
+
+
+def test_c5_holds_with_retries(openhop, monkeypatch, capsys):
+    """Every CoreScope call times out quickly, so the lookups retry until the wall budget is
+    gone; the self-revoke is as fast as with CoreScope off."""
+    import advisor.corescope as cs_mod
+    monkeypatch.setattr(contracts, "CORESCOPE_REVIEW_BUDGET_S", 3.0)
+    monkeypatch.setattr(contracts, "CORESCOPE_TIMEOUT_S", 0.3)
+    monkeypatch.setattr(cs_mod, "CORESCOPE_TIMEOUT_S", 0.3)
+    release = threading.Event()
+    monkeypatch.setattr(service_mod, "CoreScope", blocking_scope(release))
+    try:
+        off = _time_to_setperm(openhop, monkeypatch, hang=False, clock=Clock())
+        (openhop.data / C.STATE_FILE).unlink()
+        hung = _time_to_setperm(openhop, monkeypatch, hang=True, clock=Clock(NOW + 3600))
+    finally:
+        release.set()
+    rv = hung["review"]
+    states = [e["state"] for e in cs_events(rv, "health")]
+    with capsys.disabled():
+        print("\nC5 with retries: time to setperm: CoreScope off %.3f s, timing out %.3f s;"
+              " review %.2f s; health %s" % (off["setperm"], hung["setperm"], hung["total"],
+                                              states))
+    assert abs(hung["setperm"] - off["setperm"]) < 1.0
+    assert states == ["retrying", "retrying", "failed"]
+    assert rv["state"] == "done" and rv["phases"]["cleanup"]["state"] == "done"
+    assert hung["total"] < 3.0 + 3.0
+
+
+def _summary(kind, **ctx):
+    return service_mod._corescope_summary(kind, ctx)
+
+
+@pytest.mark.parametrize("kind, ctx, takeaway", [
+    ("observer_metrics", {"noise_history": []},
+     "CoreScope has no noise history for it (it doesn't report as an observer)"),
+    ("battery", {"battery": []}, "CoreScope has no battery history for it"),
+    ("analytics", {"heard_by": [], "heard_trend": None},
+     "CoreScope has no heard-by record for it (no observer has logged it)"),
+    ("health", {"observers": None}, "CoreScope has no observer record for it"),
+    ("clock_skew", {"clock": None}, "CoreScope has no clock record for it"),
+])
+def test_corescope_nothing_on_record_is_neutral(kind, ctx, takeaway):
+    assert _summary(kind, **ctx) == ("nothing on record", takeaway, [])
+
+
+def test_corescope_heard_by_summary():
+    rows = [{"prefix": "a9cded6a7826", "name": "x", "count": 6009, "median_snr_db": 12.0},
+            {"prefix": "ab12cd34ef56", "name": "y", "count": 30, "median_snr_db": 6.0}]
+    reply, takeaway, learned = _summary("analytics", heard_by=rows, heard_trend=None)
+    assert reply == "heard by 2 observers, median +9 dB, 6039 packets"
+    assert takeaway == "Heard by 2 observers, median +9 dB, 6039 packets"
+    assert learned == [("links", "cs.heard_by", "CoreScope: " + reply)]
+    trend = {"recent_median_snr_db": 4.0, "earlier_median_snr_db": 8.0, "count": 30}
+    reply, takeaway, learned = _summary("analytics", heard_by=rows, heard_trend=trend)
+    assert takeaway == ("Heard by 2 observers, median +9 dB, 6039 packets;"
+                        " heard at +4.0 dB lately, +8.0 dB before")
+    assert [k for _, k, _ in learned] == ["cs.heard_by", "cs.trend"]
+
+
+def test_corescope_neutral_events_in_a_review(openhop, fixture_scope):
+    fixture_scope.missing = {"battery"}
+
+    async def t(service, fake, rep):
+        await review(service)
+        await wait_review(service)
+        rt = runtime(openhop)["review"]
+        check_event_log(rt)
+        [battery] = cs_events(rt, "battery")
+        assert (battery["state"], battery["reply"], battery["takeaway"]) == (
+            "answered", "nothing on record", "CoreScope has nothing on record for this")
+        [analytics] = cs_events(rt, "analytics")
+        assert analytics["state"] == "answered" and analytics["reply"].startswith("heard by ")
+        assert analytics["topic"] == "links"
+        links = [i["text"] for i in rt["learned"]["links"]]
+        assert any(x.startswith("CoreScope: heard by ") for x in links)
+        assert all(e["state"] != "failed" for e in cs_events(rt))
     with_fake(t, openhop, context=CS_ON)
