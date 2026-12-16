@@ -157,8 +157,9 @@ def test_defaults_without_config(openhop):
     assert rt["companion"] == {"state": "unset", "error": None, "name": "", "port": 0}
     assert rt["advisor_key"] is None and rt["ledger"] == {"pending": []}
     assert rt["pins"] == {} and rt["review"]["state"] == "idle"
-    assert rt["limits"] == {"reviews_last_hour": 0, "max_per_hour": 6, "next_allowed": {},
-                            "zero_hop": {}}
+    assert rt["limits"] == {"reviews_last_hour": 0, "max_per_hour": 6,
+                            "zero_hop_reviews_last_hour": 0, "zero_hop_max_per_hour": 20,
+                            "next_allowed": {}, "zero_hop": {}}
     assert {"version", "updated_at", "problems", "manager", "mailbox"} <= set(rt)
 
 
@@ -1924,9 +1925,11 @@ def test_zero_hop_target_is_exempt_from_the_wait_and_the_hourly_cap(openhop):
         limits = runtime(openhop)["limits"]
         assert limits["reviews_last_hour"] == contracts.MAX_REVIEWS_PER_HOUR
         assert limits["next_allowed"] == {} and limits["zero_hop"] == {T: True}
+        assert limits["zero_hop_reviews_last_hour"] == 2       # their own cap instead
         saved = json.loads((openhop.data / C.STATE_FILE).read_text())
         assert saved["last_start"] == {}
         assert saved["review_starts"] == [NOW - 3000 + i * 60 for i in range(6)]
+        assert saved["zero_hop_starts"] == [NOW, NOW + 60]
         # limits.zero_hop only covers a recent read
         clock.now += contracts.PREPARE_VALID_S + 1
         assert service.limits_payload()["zero_hop"] == {}
@@ -1989,6 +1992,122 @@ def test_a_zero_hop_review_whose_session_fails_still_counts(openhop, monkeypatch
                                      "fw_level": 1})
         assert (await wait_review(service))["state"] == "failed"
         assert runtime(openhop)["limits"]["reviews_last_hour"] == 1
+    with_fake(t, openhop)
+
+
+def test_the_route_is_read_through_on_contact_not_a_patched_companion(openhop, monkeypatch):
+    seen = []
+    inner = service_mod.collect
+
+    async def recording(comp, **kw):
+        seen.append(("ensure_contact" in vars(comp), kw.get("on_contact")))
+        return await inner(comp, **kw)
+    monkeypatch.setattr(service_mod, "collect", recording)
+
+    async def t(service, fake, rep):
+        fake.set_route(TARGET, ZERO_HOP)
+        await review(service)
+        assert (await wait_review(service))["state"] == "done"
+        [(patched, on_contact)] = seen
+        assert patched is False and callable(on_contact)
+        assert runtime(openhop)["limits"]["zero_hop_reviews_last_hour"] == 1
+    with_fake(t, openhop)
+
+
+def test_a_route_no_longer_zero_hop_over_the_limit_stops_before_the_login(openhop):
+    full_hour(openhop)          # oldest start 50 min ago: free again in 10 min
+
+    async def t(service, fake, rep):
+        fake.set_route(TARGET, ZERO_HOP)
+        await ok(service, "prepare", {"pubkey": T, "name": "Hilltop", "admin": False})
+        fake.set_route(TARGET, ONE_HOP)         # openHop learned a relayed path meanwhile
+        await ok(service, "review", {"pubkey": T, "window_s": 60, "role": "guest",
+                                     "fw_level": 1})
+        rv = await wait_review(service)
+        assert rv["state"] == "failed"
+        assert rv["error"] == ("This repeater is no longer a direct neighbour, and the review"
+                               " limit is reached: try again in 10 min")
+        assert fake.mesh_frames() == []         # nothing at all went on the air
+        assert runtime(openhop)["review"]["phases"]["cleanup"]["state"] == "skipped"
+        limits = runtime(openhop)["limits"]     # and nothing was counted
+        assert limits["reviews_last_hour"] == contracts.MAX_REVIEWS_PER_HOUR
+        assert limits["zero_hop_reviews_last_hour"] == 0 and limits["next_allowed"] == {}
+        saved = json.loads((openhop.data / C.STATE_FILE).read_text())
+        assert saved["review_starts"] == [NOW - 3000 + i * 60 for i in range(6)]
+        assert saved["zero_hop_starts"] == []
+        # the page may have logged in: the entry stays for the ledger's own check
+        assert [e["pubkey"] for e in runtime(openhop)["ledger"]["pending"]] == [T]
+    with_fake(t, openhop)
+
+
+def test_a_route_no_longer_zero_hop_still_removes_an_admin_login(openhop):
+    full_hour(openhop)
+
+    async def t(service, fake, rep):
+        fake.set_route(TARGET, ZERO_HOP)
+        await ok(service, "prepare", {"pubkey": T, "name": "Hilltop", "admin": True})
+        fake.set_route(TARGET, ONE_HOP)
+        await ok(service, "review", {"pubkey": T, "window_s": 60, "role": "admin",
+                                     "fw_level": 1})
+        rv = await wait_review(service)
+        assert rv["state"] == "failed" and "no longer a direct neighbour" in rv["error"]
+        assert last_two_mesh(fake) == REVOKED        # A1: the page logged in as admin
+        assert fc.LOGIN not in [p[0] for p in fake.mesh_frames()[:-2]]  # no review login
+    with_fake(t, openhop, admin=True)
+
+
+@pytest.mark.parametrize("window_s", [60, 1800])
+def test_a_direct_neighbour_shows_as_zero_hop_after_its_first_review(openhop, window_s):
+    clock = Clock()
+
+    async def t(service, fake, rep):
+        assert runtime(openhop)["limits"]["zero_hop"] == {}
+        await review(service, window_s=window_s)    # route unknown: counted as before
+        assert (await wait_review(service))["state"] == "done"
+        limits = runtime(openhop)["limits"]
+        assert limits["reviews_last_hour"] == 1 and limits["zero_hop"] == {T: True}
+        # valid for PREPARE_VALID_S, or the review's window if longer
+        clock.now += max(contracts.PREPARE_VALID_S, window_s) - 1
+        assert service.limits_payload()["zero_hop"] == {T: True}
+        clock.now += 2
+        assert service.limits_payload()["zero_hop"] == {}
+    with_fake(t, openhop, clock=clock, route_after_login=ZERO_HOP)
+
+
+def test_the_zero_hop_cap_refuses_the_21st_local_review_in_an_hour(openhop):
+    n = contracts.ZERO_HOP_REVIEWS_PER_HOUR
+    (openhop.data / "state.json").write_text(json.dumps({
+        "schema": 1, "advisor_key": None, "review_starts": [], "last_start": {},
+        "zero_hop_starts": [NOW - 3000 + i * 60 for i in range(n - 1)]}))
+
+    async def t(service, fake, rep):
+        fake.set_route(TARGET, ZERO_HOP)
+        assert runtime(openhop)["limits"]["zero_hop_reviews_last_hour"] == n - 1
+        await review(service)                   # the 20th
+        assert (await wait_review(service))["state"] == "done"
+        limits = runtime(openhop)["limits"]
+        assert (limits["zero_hop_reviews_last_hour"], limits["zero_hop_max_per_hour"]) == (n, n)
+        assert limits["reviews_last_hour"] == 0     # not the general cap
+        before = len(fake.received)
+        result = await cmd(service, "prepare", {"pubkey": T, "name": "Hilltop", "admin": False})
+        assert result["ok"] is False
+        assert result["error"] == ("Local reviews are limited to 20 an hour (a repeater may"
+                                   " flood its replies): try again in 10 min")
+        assert fc.ADD_CONTACT not in [p[0] for p in fake.received[before:]]
+    with_fake(t, openhop)
+
+
+def test_the_zero_hop_cap_is_checked_again_at_review_start(openhop):
+    n = contracts.ZERO_HOP_REVIEWS_PER_HOUR
+
+    async def t(service, fake, rep):
+        fake.set_route(TARGET, ZERO_HOP)
+        await ok(service, "prepare", {"pubkey": T, "name": "Hilltop", "admin": False})
+        service._zero_hop_starts = [NOW - 3000] * n     # filled in the meantime
+        result = await cmd(service, "review", {"pubkey": T, "window_s": 60, "role": "guest",
+                                               "fw_level": 1})
+        assert result["ok"] is False and "Local reviews are limited" in result["error"]
+        assert fake.mesh_frames() == []
     with_fake(t, openhop)
 
 
@@ -2114,8 +2233,25 @@ def test_corescope_retries_charge_the_budget_and_stop_when_it_is_spent(openhop, 
         assert fixture_scope.calls == ["health"] * 2
         assert [e["state"] for e in cs_events(rt)] == ["retrying", "failed", "skipped"]
         skipped = cs_events(rt)[-1]
+        # the budget went on a failed lookup: "used up", not "not needed" (and not a failure)
         assert (skipped["step"], skipped["reply"], skipped["takeaway"]) == (
-            "corescope.neighbors", "not needed", None)
+            "corescope.neighbors", "call budget used up", None)
+    with_fake(t, openhop, context=CS_ON)
+
+
+def test_corescope_budget_skip_is_not_needed_when_everything_asked_was_answered(
+        openhop, fixture_scope, monkeypatch):
+    import advisor.corescope as cs_mod
+    monkeypatch.setattr(cs_mod, "CORESCOPE_PER_REVIEW", 2)
+
+    async def t(service, fake, rep):
+        await review(service)
+        await wait_review(service)
+        rt = runtime(openhop)["review"]
+        assert fixture_scope.calls == ["health", "neighbors"]
+        assert [e["state"] for e in cs_events(rt)] == ["answered", "answered", "skipped"]
+        skipped = cs_events(rt)[-1]
+        assert (skipped["step"], skipped["reply"]) == ("corescope.analytics", "not needed")
     with_fake(t, openhop, context=CS_ON)
 
 

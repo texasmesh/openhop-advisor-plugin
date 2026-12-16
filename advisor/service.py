@@ -100,6 +100,18 @@ class Refused(Exception):
     """A command the service says no to; the message is shown on the page."""
 
 
+class _LimitReached(Refused):
+    """An A12 limit says no; ``wait_s`` is how long until it would say yes."""
+
+    def __init__(self, message: str, wait_s: float) -> None:
+        super().__init__(message)
+        self.wait_s = wait_s
+
+
+def _minutes(wait_s: float) -> int:
+    return max(1, int(-(-wait_s // 60)))
+
+
 def _idle_review() -> dict[str, Any]:
     return {"state": "idle", "review_id": None, "pubkey": None, "name": None, "step": None,
             "progress": 0.0, "started_at": None, "eta_s": None, "error": None, "report": None,
@@ -334,8 +346,9 @@ class Service:
         # pubkey -> (when, name, zero_hop): zero_hop is the companion's route as Advisor read
         # it at prepare, never anything the page said.
         self._prepared: dict[str, tuple[float, str, bool]] = {}
-        # pubkey -> when the service last read a zero-hop route to it (limits.zero_hop).
-        self._zero_hop: dict[str, float] = {}
+        # pubkey -> (when, for how long) the service last read a zero-hop route to it
+        # (limits.zero_hop): PREPARE_VALID_S, or a review's window if that is longer.
+        self._zero_hop: dict[str, tuple[float, float]] = {}
         # Unanswered mesh requests per target (monotonic), from every closed session. A
         # previous run may have left requests in flight, so start counts as one for all.
         self._unanswered: dict[str, float] = {}
@@ -344,6 +357,7 @@ class Service:
         state = self._load_state()
         self.advisor_key: Optional[str] = state["advisor_key"]
         self._review_starts: list[float] = state["review_starts"]
+        self._zero_hop_starts: list[float] = state["zero_hop_starts"]   # their own cap
         self._last_start: dict[str, float] = state["last_start"]
         self._retry_mesh: list[float] = state["retry_mesh"]   # ledger-retry mesh requests
         self._cs_budget = CoreScopeBudget(clock=self._clock, stamps=state["corescope_calls"],
@@ -872,11 +886,10 @@ class Service:
                 await self._open(comp)
                 # The limits are checked only once the companion's own route is known (a
                 # local read): a zero-hop target is exempt from the per-repeater wait and
-                # the hourly cap. Checked before the contact is added, so a refused prepare
-                # changes nothing.
+                # the hourly cap, but has its own cap. Checked before the contact is added,
+                # so a refused prepare changes nothing.
                 zero_hop = await self._read_zero_hop(comp, pubkey)
-                if not zero_hop:
-                    self._check_limits(pubkey)
+                self._check_limits(pubkey, zero_hop=zero_hop)
                 await comp.ensure_contact(pubkey, name)
             except CompanionError as exc:
                 raise Refused("Couldn't use Advisor's companion: "
@@ -921,12 +934,11 @@ class Service:
         if "ledger" in self._faults:
             raise Refused("Advisor's list of repeaters to remove its access from (revoke.json)"
                           " can't be used. Fix it first.")
-        # A zero-hop target (as read at prepare) is exempt from the limits; whether this
+        # A zero-hop target (as read at prepare) is held to the zero-hop cap only; how this
         # review counts is decided once its own session has read the route again
         # (_review_run). Any other target is checked and counted now, as always.
         exempt = prepared[2]
-        if not exempt:
-            self._check_limits(pubkey)
+        self._check_limits(pubkey, zero_hop=exempt)
         host, port = self._companion_target()
         del self._prepared[pubkey]
         name = prepared[1]
@@ -1020,16 +1032,22 @@ class Service:
         self._review_starts = [t for t in self._review_starts if -hour < now - t < hour]
         gap = contracts.MIN_SECONDS_BETWEEN_SAME_TARGET
         self._last_start = {pk: t for pk, t in self._last_start.items() if -gap < now - t < gap}
-        valid = contracts.PREPARE_VALID_S
-        self._zero_hop = {pk: t for pk, t in self._zero_hop.items() if 0 <= now - t <= valid}
+        self._zero_hop_starts = [t for t in self._zero_hop_starts if -hour < now - t < hour]
+        self._zero_hop = {pk: (t, valid) for pk, (t, valid) in self._zero_hop.items()
+                          if 0 <= now - t <= valid}
 
-    def _count_review(self, pubkey: str, started_at: float) -> None:
-        """Record a review start against the A12 limits (per repeater and per hour)."""
-        self._review_starts.append(started_at)
-        self._last_start[pubkey] = started_at
+    def _count_review(self, pubkey: str, started_at: float, *, zero_hop: bool = False) -> None:
+        """Record a review start against the A12 limits: per repeater and per hour, or, for a
+        zero-hop review, only against the zero-hop cap."""
+        if zero_hop:
+            self._zero_hop_starts.append(started_at)
+        else:
+            self._review_starts.append(started_at)
+            self._last_start[pubkey] = started_at
         self._save_state()
 
-    async def _read_zero_hop(self, comp: AdvisorCompanion, pubkey: str) -> bool:
+    async def _read_zero_hop(self, comp: AdvisorCompanion, pubkey: str,
+                             valid_s: float = contracts.PREPARE_VALID_S) -> bool:
         """Whether the companion's stored route to ``pubkey`` is direct with no relays (a
         local read, no airtime). Remembered for limits.zero_hop. A failed read is an unknown
         route (False); a hijacked companion still raises."""
@@ -1041,29 +1059,61 @@ class Service:
             logger.info("route read failed (%s); counting the review", type(exc).__name__)
             route = None
         zero_hop = route_is_zero_hop(route)
-        if zero_hop:
-            self._zero_hop[pubkey] = self._clock()
-        else:
-            self._zero_hop.pop(pubkey, None)
+        self._remember_route(pubkey, zero_hop, valid_s)
         return zero_hop
 
-    def _check_limits(self, pubkey: str) -> None:
+    def _remember_route(self, pubkey: str, zero_hop: bool, valid_s: float) -> None:
+        if zero_hop:
+            self._zero_hop[pubkey] = (self._clock(), max(contracts.PREPARE_VALID_S, valid_s))
+        else:
+            self._zero_hop.pop(pubkey, None)
+
+    async def _note_route(self, comp: AdvisorCompanion, pubkey: str, valid_s: float) -> None:
+        """After a session, read the route again for limits.zero_hop (a direct neighbour's
+        route is often learned only at its login). Local, no airtime; never raises: a failed
+        read leaves limits.zero_hop as it was."""
+        try:
+            route = await comp.contact_route(pubkey)
+        except Exception as exc:
+            logger.info("route read after the review failed (%s)", type(exc).__name__)
+            return
+        self._remember_route(pubkey, route_is_zero_hop(route), valid_s)
+
+    def _check_limits(self, pubkey: str, *, zero_hop: bool = False) -> None:
+        """Raise _LimitReached if a review of ``pubkey`` may not start now. A zero-hop target
+        skips the per-repeater wait and the hourly cap, but has a cap of its own."""
         now = self._clock()
         self._prune_limits(now)
+        hour = 3600.0
+        if zero_hop:
+            if len(self._zero_hop_starts) >= contracts.ZERO_HOP_REVIEWS_PER_HOUR:
+                wait = min(self._zero_hop_starts) + hour - now
+                raise _LimitReached(
+                    "Local reviews are limited to %d an hour (a repeater may flood its"
+                    " replies): try again in %d min"
+                    % (contracts.ZERO_HOP_REVIEWS_PER_HOUR, _minutes(wait)), wait)
+            return
         if len(self._review_starts) >= contracts.MAX_REVIEWS_PER_HOUR:
-            raise Refused("Advisor has run %d reviews in the last hour, its limit, to keep the"
-                          " mesh quiet. Try again later." % contracts.MAX_REVIEWS_PER_HOUR)
+            raise _LimitReached(
+                "Advisor has run %d reviews in the last hour, its limit, to keep the mesh"
+                " quiet. Try again later." % contracts.MAX_REVIEWS_PER_HOUR,
+                min(self._review_starts) + hour - now)
         if pubkey in self._last_start:
             wait = contracts.MIN_SECONDS_BETWEEN_SAME_TARGET - (now - self._last_start[pubkey])
-            raise Refused("This repeater was reviewed less than 10 minutes ago. To keep the"
-                          " mesh quiet, try again in %d min." % max(1, round(wait / 60)))
+            raise _LimitReached("This repeater was reviewed less than 10 minutes ago. To keep"
+                                " the mesh quiet, try again in %d min."
+                                % max(1, round(wait / 60)), wait)
 
     def limits_payload(self) -> dict[str, Any]:
         now = self._clock()
         self._prune_limits(now)
         gap = contracts.MIN_SECONDS_BETWEEN_SAME_TARGET
+        # The page treats all of this as hints (zero_hop included: it only shows the target
+        # as local); the service decides, from its own route reads, at prepare and review.
         return {"reviews_last_hour": len(self._review_starts),
                 "max_per_hour": contracts.MAX_REVIEWS_PER_HOUR,
+                "zero_hop_reviews_last_hour": len(self._zero_hop_starts),
+                "zero_hop_max_per_hour": contracts.ZERO_HOP_REVIEWS_PER_HOUR,
                 "next_allowed": {pk: t + gap for pk, t in self._last_start.items()},
                 "zero_hop": {pk: True for pk in self._zero_hop}}
 
@@ -1127,16 +1177,19 @@ class Service:
                           started_at: float, context: dict[str, Any], log: _LiveLog, *,
                           counted: bool = True) -> None:
         cancel = self._cancel
-        # A zero-hop review (exempt at prepare) is counted against the A12 limits unless its
-        # own session reads the route as still zero-hop before the first mesh request; any
-        # path that never gets that far counts it.
+        # A zero-hop review (exempt at prepare) counts against the zero-hop cap if its own
+        # session reads the route as still zero-hop before the first mesh request, else
+        # against the A12 limits (on_contact); any path that never gets that far counts it
+        # against the A12 limits.
         decided = [counted]
+        refused = False
+        # limits.zero_hop read during or after this review stays valid while it runs.
+        route_valid_s = max(float(contracts.PREPARE_VALID_S), float(window_s))
 
         def count(zero_hop: bool) -> None:
             if not decided[0]:
                 decided[0] = True
-                if not zero_hop:
-                    self._count_review(pubkey, started_at)
+                self._count_review(pubkey, started_at, zero_hop=zero_hop)
         self._window_s = window_s
         snapshot: Optional[dict] = None
         facts: Optional[dict] = None
@@ -1178,16 +1231,27 @@ class Service:
                                                - C.REVOKE_RESERVE)
                         self._review_comps.append(comp)
                         session = comp
-                        if not decided[0]:
+
+                        async def on_contact() -> None:
                             # collect() opens the session and adds the contact, then logs in:
-                            # the route is read between the two, before anything is sent.
-                            ensure_contact = comp.ensure_contact
-
-                            async def ensure_then_count(pk: str, nm: str) -> None:
-                                await ensure_contact(pk, nm)
-                                count(await self._read_zero_hop(session, pk))
-
-                            comp.ensure_contact = ensure_then_count  # type: ignore[method-assign]
+                            # the route is read between the two, before anything is sent. A
+                            # route no longer zero-hop is held to the A12 limits after all; if
+                            # they say no, the review stops here, counting nothing.
+                            if decided[0]:
+                                return
+                            zero_hop = await self._read_zero_hop(session, pubkey,
+                                                                 route_valid_s)
+                            try:
+                                self._check_limits(pubkey, zero_hop=zero_hop)
+                            except _LimitReached as exc:
+                                decided[0] = True
+                                if zero_hop:
+                                    raise
+                                raise Refused(
+                                    "This repeater is no longer a direct neighbour, and the"
+                                    " review limit is reached: try again in %d min"
+                                    % _minutes(exc.wait_s)) from None
+                            count(zero_hop)
                         # The start login is the session's first request: its "not admin" is
                         # trustworthy if nothing to this repeater went unanswered before it.
                         quiet = self._quiet_at(None, pubkey) <= time.monotonic()
@@ -1206,7 +1270,10 @@ class Service:
                             comp, pubkey=pubkey, name=name, window_s=window_s, page_role=role,
                             progress=self._on_progress, cancel=cancel,
                             on_admin=on_admin, on_not_admin=on_not_admin, events=log,
-                            on_role=self._set_role)
+                            on_role=self._set_role, on_contact=on_contact)
+                except Refused as exc:
+                    outcome, error, refused = "failed", str(exc), True
+                    logger.info("review %s refused at session start: %s", rid, exc)
                 except Hijacked:
                     outcome, error = "failed", HIJACKED
                 except CompanionError as exc:
@@ -1227,7 +1294,14 @@ class Service:
                             "the review was cancelled" if outcome == "cancelled" else None))
                         log.phase("cleanup", "running")
                         setperm_first = await self._end_action(pubkey, role, facts)
-                        if setperm_first is not None:
+                        if refused and setperm_first is False:
+                            # Refused before the login: Advisor sent nothing, so the check
+                            # waits for the ledger's own retry (its entry stays). Only a
+                            # page that logged in as admin still has its access removed now.
+                            log.phase("cleanup", "skipped",
+                                      reason="nothing was sent: Advisor checks its access"
+                                      " later (see the banner)")
+                        elif setperm_first is not None:
                             self._on_progress("setperm", 0.98)
                             result = await self._revoke_target(comp, pubkey, name, host, port,
                                                                setperm_first=setperm_first,
@@ -1241,6 +1315,12 @@ class Service:
                         if comp is not None:
                             if comp.own_pubkey_hex:
                                 self._set_advisor_key(comp.own_pubkey_hex)
+                                # After the self-revoke, never before it: the route as it is
+                                # now, so a direct neighbour whose route was learned at its
+                                # login shows as local next time.
+                                if error != HIJACKED and (
+                                        facts is None or facts.get("stopped") != "hijacked"):
+                                    await self._note_route(comp, pubkey, route_valid_s)
                             await self._close(comp)
             # Only now, with the mesh session over and Advisor's access dealt with, does the
             # review wait for CoreScope, for what is left of its wall budget (C5); a cancel
@@ -1377,6 +1457,9 @@ class Service:
         not_found = False
         history = 0
         stop = False
+        # Every lookup this review asked got an answer (no failed attempt, even one later
+        # retried): only then is a budget skip "not needed" rather than "used up".
+        asked, all_answered = 0, True
         for kind in contracts.CORESCOPE_REVIEW_ORDER:
             if stop:
                 break
@@ -1392,15 +1475,20 @@ class Service:
                 seq = log.start(phase, text, "corescope", title, why=step_text(text, "why"),
                                 request="GET " + path_for(kind, pubkey), instance=instance)
                 try:
+                    asked += 1
                     body = await client.fetch(kind, pubkey, bucket="review")
                 except CoreScopeError as exc:
                     category = exc.category
                     if category == "budget":
-                        # Enough asked for this review (or this hour): not a failure.
-                        log.finish(seq, "skipped", reply="not needed")
+                        # Enough asked for this review (or this hour): not a failure. "Not
+                        # needed" only if everything asked was answered.
+                        asked -= 1
+                        log.finish(seq, "skipped", reply="not needed"
+                                   if asked and all_answered else "call budget used up")
                         failure = failure or ("budget" if not raw else None)
                         stop = True
                         break
+                    all_answered = False
                     delay = contracts.CORESCOPE_RETRY_BASE_S * 2 ** attempt
                     if self._corescope_may_retry(client, category, attempt, delay, deadline):
                         log.finish(seq, "retrying", reply="no answer (%s), retrying in %s s"
@@ -1920,7 +2008,8 @@ class Service:
                 logger.warning("could not read pins (%s)", type(exc).__name__)
 
     def _load_state(self) -> dict[str, Any]:
-        state: dict[str, Any] = {"advisor_key": None, "review_starts": [], "last_start": {},
+        state: dict[str, Any] = {"advisor_key": None, "review_starts": [],
+                                 "zero_hop_starts": [], "last_start": {},
                                  "retry_mesh": [], "corescope_calls": None,
                                  "corescope_instance": None, "corescope_changed_at": None}
         try:
@@ -1939,6 +2028,10 @@ class Service:
         if isinstance(starts, list):
             state["review_starts"] = [float(t) for t in starts
                                       if isinstance(t, (int, float))][-100:]
+        starts = data.get("zero_hop_starts")
+        if isinstance(starts, list):
+            state["zero_hop_starts"] = [float(t) for t in starts
+                                        if isinstance(t, (int, float))][-100:]
         spent = data.get("retry_mesh")
         if isinstance(spent, list):
             state["retry_mesh"] = [float(t) for t in spent
@@ -1966,6 +2059,7 @@ class Service:
         self._retry_budget_left()               # prunes _retry_mesh to the last hour
         self._write_json(C.STATE_FILE, {"schema": 1, "advisor_key": self.advisor_key,
                                         "review_starts": self._review_starts,
+                                        "zero_hop_starts": self._zero_hop_starts,
                                         "last_start": self._last_start,
                                         "retry_mesh": self._retry_mesh,
                                         "corescope_calls": self._cs_budget.stamps(),
