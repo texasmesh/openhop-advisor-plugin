@@ -333,6 +333,44 @@ def test_ensure_contact_adds_when_missing_and_reports_table_full():
     run(t)
 
 
+@pytest.mark.parametrize("value,want", [
+    (0xFF, {"known": False, "hops": None, "hash_size": None}),
+    (0x00, {"known": True, "hops": 0, "hash_size": 1}),
+    (0x42, {"known": True, "hops": 2, "hash_size": 2}),
+    (0xC1, {"known": False, "hops": None, "hash_size": None}),
+])
+def test_contact_route_parses_out_path_len(value, want):
+    async def t(fake, c):
+        fake.set_route(TARGET, value)
+        assert await c.contact_route(T) == want
+        assert c.mesh_requests == 0 and fake.mesh_frames() == []
+    run(t)
+
+
+def test_contact_route_unknown_by_default_and_none_when_not_found():
+    async def t(fake, c):
+        assert await c.contact_route(T) is None
+        await c.ensure_contact(T, "Hilltop")
+        assert await c.contact_route(T) == {"known": False, "hops": None, "hash_size": None}
+        assert contracts.route_is_zero_hop(await c.contact_route(T)) is False
+        with pytest.raises(ValueError):
+            await c.contact_route("zz")
+        assert c.mesh_requests == 0 and fake.mesh_frames() == []
+    run(t)
+
+
+def test_contact_route_learned_after_login():
+    async def t(fake, c):
+        fc.Repeater(fake, route_after_login=0)
+        await c.ensure_contact(T, "Hilltop")
+        assert (await c.contact_route(T))["known"] is False
+        assert (await c.login_blank(T))["outcome"] == "not_admin"
+        route = await c.contact_route(T)
+        assert route == {"known": True, "hops": 0, "hash_size": 1}
+        assert contracts.route_is_zero_hop(route)
+    run(t)
+
+
 def test_login_blank_success():
     async def t(fake, c):
         fake.script[fc.LOGIN] = lambda p: [fc.sent(timeout_ms=100), fc.login_fail(pk=OTHER),

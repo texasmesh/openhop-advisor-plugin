@@ -173,6 +173,7 @@ def corescope_ctx(**overrides) -> dict:
         "battery": _hourly(7, lambda t: {"mv": 3950}),
         "clock": {"median_skew_s": 1.0, "drift_s_per_day": 2.0},
         "relay": {"count_24h": 300, "observers": 6},
+        "heard_by": None,           # per-observer analytics medians: tests opt in
     }
     ctx.update(copy.deepcopy(overrides))
     return ctx

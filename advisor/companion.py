@@ -89,6 +89,7 @@ from advisor.contracts import (
     RESP_SELF_INFO,
     RESP_SENT,
     TXT_TYPE_CLI_DATA,
+    Route,
 )
 
 logger = logging.getLogger("advisor.companion")
@@ -111,6 +112,7 @@ _DRAIN_MAX = 64             # messages per drain; a flood of channel chatter can
 
 _APP_START = bytes([CMD_APP_START, 3, 0, 0, 0, 0, 0, 0])
 _OUT_PATH_UNKNOWN = 0xFF
+_CONTACT_OUT_PATH_LEN = 1 + 34       # frame offset of out_path_len (code byte + body @34)
 _ADV_TYPE_REPEATER = 2
 _PATH_SIZE = 64
 
@@ -567,6 +569,24 @@ class AdvisorCompanion:
         if len(frame) > 1 and frame[1] == ERR_TABLE_FULL:
             raise CompanionError("contact table full")
         raise CompanionError("could not add the contact")
+
+    async def contact_route(self, pubkey_hex: str) -> Route | None:
+        """The companion's stored route to a contact, read locally (no airtime, no budget).
+
+        ``None`` when the contact isn't in the table. ``known`` is False for an unknown path
+        (out_path_len 0xFF) or an invalid hash size (firmware has no 4-byte hashes)."""
+        pk = _pubkey(pubkey_hex)
+        frame = await self._local(bytes([CMD_GET_CONTACT_BY_KEY]) + pk, {RESP_CONTACT, RESP_ERR})
+        if frame[0] == RESP_ERR:
+            if len(frame) < 2 or frame[1] != ERR_NOT_FOUND:
+                raise CompanionError("contact lookup failed")
+            return None
+        if len(frame) <= _CONTACT_OUT_PATH_LEN:
+            raise CompanionError("contact reply too short")
+        value = frame[_CONTACT_OUT_PATH_LEN]
+        if value == _OUT_PATH_UNKNOWN or (value >> 6) == 3:
+            return {"known": False, "hops": None, "hash_size": None}
+        return {"known": True, "hops": value & 63, "hash_size": (value >> 6) + 1}
 
     async def login_blank(self, pubkey_hex: str) -> dict:
         """Log in with an empty password (A7).
