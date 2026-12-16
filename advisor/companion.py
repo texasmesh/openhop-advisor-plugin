@@ -24,6 +24,11 @@ answered. The alternative, flushing the queue just before sending, is not enough
 reply landing after the send would still be taken for the new one. Binary requests carry a
 tag and are matched by it, so they need no window.
 
+Retries (0.0.4). The window exists so a late reply can't answer a *different* request. A
+retry of the *identical* request (the same status or telemetry request, or the same CLI text)
+may take the late reply to the earlier attempt: it answers the same question. So the window
+records what timed out, and an identical retry skips the wait. Logins always wait.
+
 Unanswered requests (Revision 2). openHop matches a login reply by sender only: while a blank
 login is pending, any late RESPONSE from the target (a status, telemetry or binary reply to an
 earlier request) is parsed as the login's answer and comes out as LOGIN_FAIL or as a
@@ -199,6 +204,9 @@ class AdvisorCompanion:
         self._push_seq = 0
         # (kind, pk6) -> monotonic time until which replies of that kind are presumed stale.
         self._stale_until: dict[tuple[str, bytes], float] = {}
+        # (kind, pk6) -> what timed out (a CLI command's text, or the kind): an identical
+        # retry may take the late reply, so it skips the window.
+        self._stale_what: dict[tuple[str, bytes], str] = {}
 
     # ----------------------------------------------------------------------------------
     # Lifecycle
@@ -499,10 +507,15 @@ class AdvisorCompanion:
         self._check_open()
         return found[0] if found else None
 
-    async def _wait_stale(self, key: tuple[str, bytes]) -> None:
-        """Wait out the window after a timed-out request of the same kind (A11)."""
+    async def _wait_stale(self, key: tuple[str, bytes], what: Optional[str] = None) -> None:
+        """Wait out the window after a timed-out request of the same kind (A11). An identical
+        retry (``what`` equals what timed out) skips it: the late reply answers it too."""
         until = self._stale_until.get(key)
         if until is None:
+            return
+        if what is not None and self._stale_what.get(key) == what:
+            self._stale_until.pop(key, None)
+            self._stale_what.pop(key, None)
             return
         remaining = until - time.monotonic()
         if remaining > 0:
@@ -511,6 +524,7 @@ class AdvisorCompanion:
                 await asyncio.wait_for(self._dead_event.wait(), remaining)
             self._check_open()
         self._stale_until.pop(key, None)
+        self._stale_what.pop(key, None)
 
     def _unanswered(self, pk: bytes) -> None:
         now = time.monotonic()
@@ -530,9 +544,13 @@ class AdvisorCompanion:
             self._unanswered(pk)
             raise
 
-    def _timed_out(self, key: tuple[str, bytes], pk: bytes) -> None:
+    def _timed_out(self, key: tuple[str, bytes], pk: bytes, what: Optional[str] = None) -> None:
         self.consecutive_timeouts += 1
         self._stale_until[key] = time.monotonic() + self.reply_timeout_s
+        if what is None:
+            self._stale_what.pop(key, None)
+        else:
+            self._stale_what[key] = what
         self._unanswered(pk)
 
     def _answered(self) -> None:
@@ -635,13 +653,13 @@ class AdvisorCompanion:
         pk6 = pk[:_PK6]
         key = (kind, pk6)
         with self._tracked(pk):
-            await self._wait_stale(key)
+            await self._wait_stale(key, kind)
             _, _, seq0 = await self._mesh_send(payload)
             push = await self._wait_push(
                 lambda p: p[0] == push_code and len(p) >= 8 and p[2:8] == pk6,
                 seq0, self.reply_timeout_s)
         if push is None:
-            self._timed_out(key, pk)
+            self._timed_out(key, pk, kind)
             return None
         self._answered()
         return push[8:]
@@ -712,7 +730,7 @@ class AdvisorCompanion:
         async with self._cli_lock:
             self._check_open()
             with self._tracked(pk):
-                await self._wait_stale(key)
+                await self._wait_stale(key, command)
                 self._msg_waiting.clear()
                 dropped = len(await self._drain())
                 if dropped:
@@ -739,5 +757,5 @@ class AdvisorCompanion:
                         await asyncio.wait_for(self._msg_waiting.wait(),
                                                min(remaining, self.MSG_POLL_S))
                     self._check_open()
-            self._timed_out(key, pk)
+            self._timed_out(key, pk, command)
             return None

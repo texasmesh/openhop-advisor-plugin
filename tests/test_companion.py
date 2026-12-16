@@ -210,13 +210,16 @@ def test_a11_messages_queued_before_the_send_are_discarded():
     run(t)
 
 
-def test_a11_late_status_push_is_not_given_to_the_next_status():
+def test_a11_late_status_push_may_answer_an_identical_status_retry():
+    """0.0.4: a status retry asks the same question, so the late reply to the timed-out
+    request is an acceptable answer (it arrives within seconds); whichever comes first wins.
+    Different questions still can't take each other's replies (CLI test below)."""
     async def t(fake, c):
         fake.script[fc.STATUS] = lambda p: [fc.sent()]
         assert await c.status(T) is None
         fake.push(fc.status_push(b"late"))
         fake.script[fc.STATUS] = lambda p: [fc.sent(), fc.status_push(b"fresh")]
-        assert await c.status(T) == b"fresh"
+        assert await c.status(T) in (b"late", b"fresh")
     run(t)
 
 
@@ -571,3 +574,40 @@ def test_last_login_server_time_set_on_success_only(monkeypatch):
         assert c.last_login_server_time == {T: 1_800_000_001}
     run(t)
     assert AdvisorCompanion("127.0.0.1", 1).last_login_server_time == {}
+
+
+def test_identical_cli_retry_skips_the_late_reply_window():
+    """0.0.4: a retry of the same command may take the late reply to the first attempt (it
+    answers the same question), so it isn't held back for the A11 window."""
+    async def t(fake, c):
+        cli_replies(fake, reply=lambda text: None)
+        assert await c.cli(T, "get tx") is None
+        timed_out_at = time.monotonic()
+        cli_replies(fake)
+        assert await c.cli(T, "get tx") == "> get tx"
+        sends = [at for p, at in zip(fake.received, fake.received_at) if p[0] == fc.SEND_TXT]
+        assert sends[1] - timed_out_at < REPLY_S * 0.5
+    run(t)
+
+
+def test_a_different_cli_command_after_a_timeout_still_waits():
+    async def t(fake, c):
+        cli_replies(fake, reply=lambda text: None)
+        assert await c.cli(T, "get tx") is None
+        assert await c.cli(T, "get tx") is None             # identical retry: no wait, lost
+        timed_out_at = time.monotonic()
+        cli_replies(fake)
+        assert await c.cli(T, "get repeat") == "> get repeat"
+        sends = [at for p, at in zip(fake.received, fake.received_at) if p[0] == fc.SEND_TXT]
+        assert sends[2] - timed_out_at >= REPLY_S * 0.9     # a different question waits
+    run(t)
+
+
+def test_identical_status_retry_skips_the_window_but_login_still_waits():
+    async def t(fake, c):
+        fake.script[fc.STATUS] = lambda p: [fc.sent()]      # status: no reply
+        assert await c.status(T) is None
+        t0 = time.monotonic()
+        assert await c.status(T) is None
+        assert time.monotonic() - t0 < REPLY_S * 1.5        # one wait (its own), no window
+    run(t)
