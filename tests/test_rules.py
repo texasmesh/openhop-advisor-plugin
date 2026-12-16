@@ -955,6 +955,7 @@ def test_meshlens_failed_is_one_unknown(state, title):
     ("unreachable", "timeout", "CoreScope didn't answer (timed out)"),
     ("unreachable", "not_public", "CoreScope didn't answer (address not allowed)"),
     ("unreachable", "budget", "CoreScope didn't answer (call budget used up)"),
+    ("unreachable", "server_error", "CoreScope didn't answer (server error)"),
     ("unreachable", "review cancelled", "CoreScope didn't answer (review cancelled)"),
     ("unreachable", "weird\ntext", "CoreScope didn't answer"),
     ("unreachable", None, "CoreScope didn't answer"),
@@ -1156,11 +1157,18 @@ def test_advert_history():
 # link-asymmetry, heard-trend
 # --------------------------------------------------------------------------------------
 
-def _asym(heard_at: list[float], hears: float = 0.0) -> dict:
+def _asym(heard_at: list[float], hears: float = 0.0, heard_by: list | None = None) -> dict:
+    """``heard_at[i]`` (None: no observer row) is what observer i reports via health;
+    ``heard_by`` is [(i, median_snr_db)] analytics rows for the same observers."""
     rows = _rows([hears] * len(heard_at))
-    obs = [{"prefix": r["prefix"], "name": "O", "snr_db": b} for r, b in zip(rows, heard_at)]
+    obs = [{"prefix": r["prefix"], "name": "O", "snr_db": b}
+           for r, b in zip(rows, heard_at) if b is not None]
     obs.append({"prefix": "ffffffffffff", "name": "stranger", "snr_db": 30.0})
-    return make_snapshot(context=context(corescope=corescope_ctx(observers=obs)),
+    hb = None if heard_by is None else [
+        {"prefix": rows[i]["prefix"], "name": "H", "count": 50, "median_snr_db": m}
+        for i, m in heard_by] + [{"prefix": "eeeeeeeeeeee", "name": "stranger", "count": 9,
+                                  "median_snr_db": 30.0}]
+    return make_snapshot(context=context(corescope=corescope_ctx(observers=obs, heard_by=hb)),
                          neighbours=neighbours(rows))
 
 
@@ -1173,6 +1181,43 @@ def test_link_asymmetry():
     assert one(_asym([5.99, 5.99, 9.0]), "link-asymmetry")["severity"] == "fine"
     assert sevs(_asym([20.0, 20.0]), "link-asymmetry") == []
     assert sevs(_asym([20.0, 20.0, float("nan")]), "link-asymmetry") == []
+    assert all("(observer average)" in e for e in f["evidence"][:-1])
+
+
+def test_link_asymmetry_prefers_heard_by_medians():
+    # the health averages say "matched"; the per-observer 7-day medians say otherwise
+    f = one(_asym([1.0, 1.0, 1.0], heard_by=[(0, 6.0), (1, 7.0), (2, 9.0)]), "link-asymmetry")
+    assert f["severity"] == "check"
+    assert f["evidence"][-1] == "median (heard at − hears): 7 dB over 3 links"
+    assert all("(heard-by median)" in e for e in f["evidence"][:-1])
+    assert f.get("remote") is None                  # remote names stay out (C9)
+    # and the other way round
+    assert one(_asym([9.0, 9.0, 9.0], heard_by=[(0, 1.0), (1, 1.0), (2, 1.0)]),
+               "link-asymmetry")["severity"] == "fine"
+
+
+def test_link_asymmetry_pair_only_from_heard_by():
+    # observer 2 has no health row: its pair comes only from heard_by, making 3 pairs
+    f = one(_asym([6.0, 6.0, None], heard_by=[(2, 9.0)]), "link-asymmetry")
+    assert f["severity"] == "check"
+    assert f["evidence"][-1] == "median (heard at − hears): 6 dB over 3 links"
+    by = sorted(e.split(" (")[1].split(")")[0] for e in f["evidence"][:-1])
+    assert by == ["heard-by median", "observer average", "observer average"]
+    # without heard_by only two pairs: nothing to say
+    assert sevs(_asym([6.0, 6.0, None]), "link-asymmetry") == []
+
+
+def test_link_asymmetry_bad_heard_by_falls_back_to_observers():
+    for bad in (None, float("nan"), 99.0, "9", True):
+        f = one(_asym([6.0, 6.0, 9.0], heard_by=[(0, bad), (1, -20.0)]), "link-asymmetry")
+        # row 0 falls back to its observer average (6), row 1 uses its median (-20)
+        assert f["evidence"][-1] == "median (heard at − hears): 6 dB over 3 links"
+        assert "(observer average)" in f["evidence"][0]
+        assert "(heard-by median)" in f["evidence"][1]
+    for junk in ("x", 5, [None, "x", 3], {"prefix": "a1"}):
+        snap = _asym([6.0, 6.0, 9.0])
+        snap["context"]["corescope"]["heard_by"] = junk
+        assert one(snap, "link-asymmetry")["severity"] == "check"
 
 
 @pytest.mark.parametrize("recent,earlier,count,expected", [
@@ -1346,7 +1391,7 @@ _KEYS = ["sources", "meshlens", "corescope", "state", "detail", "instance", "tar
          "first_seen", "last_seen", "advert_count", "observers", "neighbours", "prefix",
          "snr_db", "heard_trend", "recent_median_snr_db", "earlier_median_snr_db", "count",
          "noise_history", "t", "dbm", "battery", "mv", "clock", "drift_s_per_day", "links",
-         "relay", "a1b2c3d4e5f6"]
+         "relay", "a1b2c3d4e5f6", "heard_by", "median_snr_db"]
 
 
 def _junk(rng: random.Random, depth: int = 0):

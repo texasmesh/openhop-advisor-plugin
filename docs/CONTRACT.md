@@ -31,7 +31,8 @@ ui/                        index.html, icon.png, css/, js/, fonts/
 tests/                     openhop_fake.py (plugin manager fake), fake_companion.py, test_*.py
 scripts/                   set_version.py, catalogue_entry.py, check_wheel_ui.py, make_sbom.py
 .github/workflows/         build-wheel.yml
-docs/                      CONTRACT.md (this), DESIGN.md, GUIDE.md, CATALOGUE.md
+docs/                      USING.md (user guide, on openbot.party), site.json, ATTRIBUTION.md,
+                           CONTRACT.md (this), DESIGN.md, GUIDE.md (developer notes), CATALOGUE.md
 ```
 
 ## Runtime environment (given by openHop)
@@ -127,6 +128,27 @@ hour, and 10 minutes between starts for the same repeater (A12). `role` is advis
 decides what is tried, never what is allowed; a review with `role: "admin"` always ends with
 the self-revoke.
 
+Zero-hop exemption (0.0.4-beta): `prepare` reads the companion's stored route to the
+repeater (a local read, before the contact is added and before the limits are checked). A
+known direct route with no relays (`contracts.route_is_zero_hop`) skips the 10-minute wait
+and the hourly cap for that prepare and for the `review` that follows it, but is held to a
+cap of its own: at most 20 zero-hop review starts in the last hour
+(`contracts.ZERO_HOP_REVIEWS_PER_HOUR`; a repeater with no stored path back to Advisor floods
+its replies, so "local" is not guaranteed), refused with "Local reviews are limited to 20 an
+hour (a repeater may flood its replies): try again in N min". The review's own companion
+session reads the route again right after it adds the contact, before its first mesh request
+(collect's `on_contact` hook): still zero-hop, and the review counts only against the
+zero-hop cap (no `next_allowed` entry, not in `reviews_last_hour`). No longer zero-hop
+(relayed, unknown or unreadable): the ordinary limits are checked then; if they allow it the
+review is counted as any other, and if not it stops there, failed with "This repeater is no
+longer a direct neighbour, and the review limit is reached: try again in N min", having sent
+nothing and counted nothing (its ledger entry stays for the ledger's own check; only a
+`role: "admin"` review still does its self-revoke at once). A session that never got as far
+as the route read is counted as any other review. Zero-hop starts are kept in `state.json`
+(`zero_hop_starts`) like the other review starts. One review at a time and the 45-request
+budget always apply. Neither command has an argument for this: the page can't claim a
+repeater is zero-hop, only the companion's route can.
+
 `forget` / `forget_all` refuse while a review of that repeater (any, for `forget_all`) runs.
 Both also delete the stored events of those reviews and clear the CoreScope cache.
 
@@ -215,7 +237,9 @@ Both also delete the stored events of those reviews and clear the CoreScope cach
   "ledger": {"pending": [{"pubkey", "name", "since", "advisor_key", "status", "last_error",
                           "last_try", "next_try", "tries"}]},
   "pins": {"Hilltop": "<64 hex>"},
-  "limits": {"reviews_last_hour": 0, "max_per_hour": 6, "next_allowed": {"<64 hex>": 1797031500.0}},
+  "limits": {"reviews_last_hour": 0, "max_per_hour": 6,
+             "zero_hop_reviews_last_hour": 0, "zero_hop_max_per_hour": 20,
+             "next_allowed": {"<64 hex>": 1797031500.0}, "zero_hop": {"<64 hex>": true}},
   "review": {"state": "idle|preparing|running|done|failed|cancelled", "review_id", "pubkey",
              "name", "step", "progress": 0.0, "started_at", "eta_s", "error",
              "role": "guest|read_only|read_write|admin|null", "window_s": 300,
@@ -240,6 +264,15 @@ Both also delete the stored events of those reviews and clear the CoreScope cach
 - `companion.state`: `unset` (no port), `error` (non-loopback host, or the last connection
   failed; `error` says why), otherwise `idle`, `connecting` or `connected`.
 - `limits.next_allowed`: per repeater, when the next review may start (epoch seconds).
+- `limits.zero_hop_reviews_last_hour` / `limits.zero_hop_max_per_hour`: zero-hop review
+  starts in the last hour and their cap (20); they are not in `reviews_last_hour`.
+- `limits.zero_hop`: repeaters whose route the service read as zero-hop (at `prepare`, at a
+  review's start, or after a review's session, so a direct neighbour whose route was learned
+  at its first login shows up), always `true`, for 10 minutes or the window of the review
+  that read it if longer; a relayed or unknown route removes the entry, a failed read after a
+  review leaves it as it was. The page may say "local (0 hop): no wait" for them; all of
+  `limits` is a hint for the page, and the service decides from its own read, never from the
+  page.
 - `review.step`: `queued`, `revoke`, `connect`, `contact`, `login`, `owner`, `telemetry`,
   `neighbours`, `status`, `ver`, `settings`, `samples`, `setperm`, `analyse`; `progress` 0-1;
   `eta_s` an estimate. `review.error` for `failed` is short text, e.g. "another client took
@@ -259,6 +292,23 @@ Both also delete the stored events of those reviews and clear the CoreScope cach
     `not_found`, `unreachable` with the error category as `detail`) only when it finishes
     or its budget runs out. Phase `history` is skipped at the start only when CoreScope is
     off or invalid.
+  - CoreScope retries (0.0.4-beta): a lookup that fails with a category in
+    `CORESCOPE_RETRYABLE` (`timeout`, `connect`, `server_error`) is asked again up to
+    `CORESCOPE_RETRIES` (2) times, after 0.5 s then 1 s, only while the 20 s wall budget
+    leaves room for the wait plus a whole call (8 s) and the call budgets allow one more
+    (every attempt is charged). The failed attempt's event ends `retrying` with reply
+    `no answer (<category>), retrying in <n> s`; each retry is a new event whose title ends
+    ` (retry n of 2)`. When the retries are used up, `connect` stops all CoreScope lookups
+    for the review; `timeout` and `server_error` move on to the next lookup. `tls`,
+    `not_public` and `invalid_url` are never retried and stop the lookups.
+  - CoreScope wording: an answer with nothing in it (no observers, no history, a 404 after
+    the first answer) is `answered` with reply `nothing on record` and a neutral takeaway
+    ("CoreScope has no noise history for it (it doesn't report as an observer)"); a lookup
+    not asked because the call budget is spent is `skipped` with no takeaway and reply
+    `not needed` if the review asked at least one lookup and every one was answered (no
+    failed attempt, retried or not), else `call budget used up` (neutral, not a failure). The analytics answer is summarised per observer ("heard by 2 observers,
+    median +9 dB, 6039 packets", no observer names) on the `links` board, plus a signal
+    trend sentence only when CoreScope has one.
   - The learned board's items are `provisional` while the review runs; when it ends they
     are final (the report then takes over the same topics).
   - While a review runs, runtime.json is rewritten at most once a second (a change within

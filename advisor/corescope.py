@@ -447,6 +447,8 @@ class CoreScope:
             resp = conn.getresponse()
             if resp.status == 404:
                 return None
+            if 500 <= resp.status <= 599:   # the server is there but failing: retryable
+                raise fail("server_error")
             if resp.status != 200:      # 3xx included: redirects are never followed
                 raise fail("not_corescope")
             if resp.getheader("Content-Encoding", "identity").strip().lower() != "identity":
@@ -595,6 +597,37 @@ def _heard_trend(analytics: dict) -> dict | None:
             "count": min(count, 10**9)}
 
 
+def _heard_by(analytics: dict) -> list[dict] | None:
+    if not isinstance(analytics.get("heardBy"), list):
+        return None
+    out = []
+    for r in _rows(analytics.get("heardBy")):
+        p, snr = _prefix(r.get("observer_id")), _num(r.get("medianSnr"), -40, 40)
+        if p and snr is not None and len(out) < _LIST_MAX:
+            out.append({"prefix": p, "name": _name(r.get("observer_name")),
+                        "count": _int(r.get("count"), 0, 10**9) or 0, "median_snr_db": snr})
+    return out
+
+
+def describe_heard_by(ctx: CoreScopeContext) -> str | None:
+    """Neutral one-line summary of ``heard_by`` for the service (no remote names), e.g.
+    "heard by 1 observer, median +12 dB, 6009 packets"; None when there is nothing."""
+    snrs, total = [], 0
+    for r in _rows(ctx.get("heard_by")) if isinstance(ctx, dict) else []:
+        snr = _num(r.get("median_snr_db"), -40, 40)
+        if snr is not None:
+            snrs.append(snr)
+            total += _int(r.get("count"), 0, 10**9) or 0
+    if not snrs:
+        return None
+    total = min(total, 10**9)
+    med = round(_median(snrs), 1)
+    n = len(snrs)
+    return "heard by %d observer%s, median %s dB, %d packet%s" % (
+        n, "" if n == 1 else "s", ("%+.1f" % med).replace(".0", "") if med else "0",
+        total, "" if total == 1 else "s")
+
+
 def _clock(skew: dict) -> dict | None:
     out = {"median_skew_s": _num(skew.get("medianSkewSec"), -1e10, 1e10),
            "drift_s_per_day": _num(skew.get("driftPerDaySec"), -1e7, 1e7)}
@@ -631,6 +664,7 @@ def to_context(instance: str, raw: dict[str, dict | None]) -> CoreScopeContext:
         neighbours=part("neighbors", _neighbours),
         links=part("reach", _links),
         heard_trend=part("analytics", _heard_trend),
+        heard_by=part("analytics", _heard_by),
         noise_history=part("observer_metrics", lambda b: _series(
             _rows(b.get("metrics")), "timestamp", "noise_floor", "dbm", -160, 0)),
         battery=part("battery", lambda b: _series(

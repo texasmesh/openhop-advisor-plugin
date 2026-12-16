@@ -119,10 +119,12 @@ const icon = ([glyph, cls, label]) => [h('span', { class: 'st-icon st-' + cls, '
 
 /* The right-hand time: "0.7 s" once answered, "waiting 3 s…" (ticking) while live. */
 function evTime(e, live) {
-  if (e.state === 'sent' || e.state === 'retrying') {
+  if (e.state === 'sent') {
     if (live && e.t) return h('span', { class: 'ev-t live', 'data-since': String(e.t), text: waitingText(e.t) });
-    return h('span', { class: 'ev-t', text: e.state === 'retrying' ? 'retried' : 'no reply recorded' });
+    return h('span', { class: 'ev-t', text: 'no reply recorded' });
   }
+  /* A finished attempt that is being retried: the retry is its own row below. */
+  if (e.state === 'retrying') return h('span', { class: 'ev-t warn', text: 'retrying' + (e.ms != null ? ' · ' + fmtMs(e.ms) : '') });
   if (e.state === 'no_answer') return h('span', { class: 'ev-t warn', text: 'no answer' + (e.ms != null ? ' · ' + fmtMs(e.ms) : '') });
   if (e.state === 'failed') return h('span', { class: 'ev-t bad', text: 'failed' + (e.ms != null ? ' · ' + fmtMs(e.ms) : '') });
   if (e.state === 'skipped') return h('span', { class: 'ev-t', text: 'skipped' });
@@ -135,7 +137,9 @@ function eventRow(e, live, csHost) {
     ? h('code', { class: 'ev-code' }, e.request ? h('span', { text: e.request }) : null,
       e.request && e.reply ? h('span', { class: 'arrow', text: ' → ' }) : null, e.reply ? h('span', { class: 'ev-reply', text: e.reply }) : null)
     : null;
-  return h('li', { class: 'ev ev-' + e.state },
+  /* "Not needed" is a neutral skip (the call budget was already met), not a failure. */
+  const neutral = e.state === 'skipped' && /^not needed\b/i.test(e.reply);
+  return h('li', { class: 'ev ev-' + e.state + (neutral ? ' ev-neutral' : '') },
     icon(EV_ICON[e.state] || EV_ICON.note),
     h('div', { class: 'ev-main' },
       h('p', { class: 'ev-title' }, h('span', { text: e.title }), remoteSpan(e.remote),
@@ -290,7 +294,7 @@ function announce(evs, phases) {
     LV.saidAt = Date.now();
     return;
   }
-  const done = evs.filter((e) => e.state !== 'sent' && e.state !== 'retrying');
+  const done = evs.filter((e) => e.state !== 'sent');
   const last = done[done.length - 1];
   if (!last || last.seq <= LV.said || Date.now() - LV.saidAt < 8000) return;
   LV.said = last.seq; LV.saidAt = Date.now();

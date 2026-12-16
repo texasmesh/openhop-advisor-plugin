@@ -30,6 +30,7 @@ Scenario switches (also settable live: GET /_dev/set?key=value, GET /_dev/reset)
   freeze=0.5       hold a running review at this fraction (for screenshots); freeze=0 runs on
   meshlens=used    Mesh Lens as the service finds it: used|not_installed|stale|invalid
   cs=ok            CoreScope during a review (when on in Settings): ok|timeout
+  zerohop=1        Harbour Light is a verified zero-hop target (no 10-minute wait, no hourly cap)
   cstest=ok        the Test button: ok|timeout|tls|not_public|connect|not_corescope|budget|...
 
 Local development only: binds 127.0.0.1, never logs request bodies (the login carries a password).
@@ -71,7 +72,7 @@ DEFAULT_SCENARIO = {
     "companion": "0", "bind": "127.0.0.1", "adverts": "ok", "auth": "0",
     "service": "up", "ledger": "1", "mismatch": "0", "limit": "0", "cap": "0", "damaged": "0",
     "restart": "0", "delfail": "0", "speed": "45", "freeze": "0", "meshlens": "used",
-    "cs": "ok", "cstest": "ok",
+    "cs": "ok", "cstest": "ok", "zerohop": "1",
 }
 CS_INSTANCES = ("scope.txme.sh", "analyzer.meshtexas.org")
 
@@ -469,10 +470,10 @@ def script(pk: str, role: str, ctx: dict, advisor: str) -> tuple[list[dict], dic
            takeaway="Its clock is 2 s behind this repeater’s.", topic="power_clock",
            learn=("power_clock", "clock", "Clock within 2 s.", ["repeater"], None)))
     a(step("identify", "owner", "repeater", "Read owner info", request="get owner.info",
-           secs=8, state="no_answer", takeaway="No reply; Advisor asks once more."))
-    a(step("identify", "owner.retry", "repeater", "Read owner info (second try)",
+           reply="no answer, retrying in 1 s", secs=8, state="retrying"))
+    a(step("identify", "owner.retry", "repeater", "Read owner info (retry 1 of 2)",
            request="get owner.info", reply="name, firmware and owner received", secs=1.2,
-           takeaway="Firmware v1.16.0.", remote="SGRR-LHTX"))
+           takeaway="Firmware v1.16.0.", remote="SGRR-LHTX", gap=1.0))
     a(step("identify", "telemetry", "repeater", "Read telemetry", request="telemetry",
            reply="battery 4.16 V, 1 sensor", secs=1.4, takeaway="Battery 4.16 V.",
            topic="power_clock",
@@ -507,6 +508,10 @@ def script(pk: str, role: str, ctx: dict, advisor: str) -> tuple[list[dict], dic
                why="observers' view of this repeater", instance=inst,
                request="GET /api/nodes/%s/health" % k, reply="11 observers", secs=0.9))
         a(step("neighbours", "corescope.reach", "corescope", "How many links it has",
+               instance=inst, request="GET /api/nodes/%s/reach?days=7" % k,
+               reply="no answer, retrying in 0.5 s", secs=2, state="retrying"))
+        a(step("neighbours", "corescope.reach.retry", "corescope",
+               "How many links it has (retry 1 of 2)",
                instance=inst, request="GET /api/nodes/%s/reach?days=7" % k,
                reply="14 links, 9 both ways", secs=1.1, topic="links"))
         a(step("neighbours", "corescope.neighbors", "corescope",
@@ -563,6 +568,10 @@ def script(pk: str, role: str, ctx: dict, advisor: str) -> tuple[list[dict], dic
                       ["repeater"], None) if i == 0 else
                ("traffic", "rx", "Receiving about 54 % of the time.", ["repeater"], None)))
     if cs_on and cs_ok:
+        a(step("history", "corescope.moves", "corescope", "Where it has moved",
+               why="a repeater that moved can change its links", instance=inst,
+               request="GET /api/nodes/%s/moves" % k, reply="nothing on record", secs=0.8,
+               takeaway="No recorded moves, which is normal."))
         a(step("history", "corescope.analytics", "corescope", "Heard-by trend over 7 days",
                instance=inst, request="GET /api/nodes/%s/analytics?days=7" % k,
                reply="342 receptions; median −4 dB now, −1 dB before", secs=1.3,
@@ -577,6 +586,9 @@ def script(pk: str, role: str, ctx: dict, advisor: str) -> tuple[list[dict], dic
                reply="7 days of samples", secs=1.0,
                learn=("power_clock", "battery7d", "Battery holds up overnight.",
                       ["corescope"], None)))
+        a(step("history", "corescope.extra", "corescope", "Hourly airtime from observers",
+               instance=inst, state="skipped", reply="not needed",
+               takeaway="The repeater's own counters already answered this."))
     if admin:
         a(step("cleanup", "setperm", "repeater", "Remove Advisor’s admin access",
                request="setperm %s 0" % short(advisor), reply="OK", secs=1.4,
@@ -625,7 +637,8 @@ def snapshot(job: dict, el: float, done: bool) -> dict:
             "seq": i + 1, "t": job["t0"] + start, "phase": x["phase"], "step": x["step"],
             "source": x["source"], "state": x["final"] if fin else "sent", "title": x["title"],
             "why": x["why"], "request": x["request"],
-            "reply": x["reply"] if fin and x["final"] in ("answered", "failed") else None,
+            "reply": x["reply"] if fin and x["final"] in ("answered", "failed", "retrying",
+                                                          "skipped") else None,
             "ms": int(x["secs"] * 1000) if fin and x["secs"] else None,
             "takeaway": x["takeaway"] if fin else None, "topic": x["topic"],
             "instance": x["instance"], "remote": x["remote"],
@@ -864,6 +877,10 @@ def run_cmd(st: dict, cmd: dict) -> dict:
             return {"ok": False, "error": "too many repeaters awaiting access removal"}
         if st["scenario"].get("damaged") == "1":
             return {"ok": False, "error": "the access list file is damaged"}
+        zero = st["scenario"].get("zerohop") == "1" and pk == HARBOUR
+        if st["next_allowed"].get(pk, 0) > now and not zero:
+            return {"ok": False, "error": "This repeater was reviewed less than 10 minutes ago. "
+                    "Try again in a few minutes."}
         st["prepared"][pk] = now
         if not any(e["pubkey"] == pk for e in st["ledger"]):
             st["ledger"].append(ledger_entry(
@@ -881,7 +898,8 @@ def run_cmd(st: dict, cmd: dict) -> dict:
             return {"ok": False, "error": "not prepared"}
         if st["review"]["state"] in ("preparing", "running"):
             return {"ok": False, "error": "a review is already running"}
-        if st["next_allowed"].get(pk, 0) > now:
+        zero = st["scenario"].get("zerohop") == "1" and pk == HARBOUR
+        if st["next_allowed"].get(pk, 0) > now and not zero:
             return {"ok": False, "error": "this repeater was reviewed less than 10 minutes ago"}
         if args.get("window_s") not in (60, 300, 1800) or args.get("role") not in (
             "guest", "read_only", "read_write", "admin"
@@ -1031,6 +1049,9 @@ def runtime(st: dict) -> dict:
             "reviews_last_hour": 6 if st["scenario"].get("limit") == "1" else len(st["reviews_at"]),
             "max_per_hour": 6,
             "next_allowed": {k: v for k, v in st["next_allowed"].items() if v > now},
+            "zero_hop": {HARBOUR: True} if st["scenario"].get("zerohop") == "1" else {},
+            "zero_hop_reviews_last_hour": 3 if st["scenario"].get("zerohop") == "1" else 0,
+            "zero_hop_max_per_hour": 20,
         },
         "review": st["review"],
         "context_status": context_status(st, now),

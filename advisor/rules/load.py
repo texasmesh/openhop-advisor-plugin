@@ -7,6 +7,7 @@ from ..contracts import (
     Finding, Snapshot,
 )
 from .common import (
+    valid_af,
     MODE_BOOT, aloha_loss, as_bool, counters, field_values, finding, fmt_num, fmt_pct, fw_before,
     setting, setting_lost, settings_read, share_evidence, wilson_lower,
 )
@@ -134,9 +135,9 @@ def tx_load(s: Snapshot) -> list[Finding]:
     tx = t.share
     evidence = [share_evidence("transmitting", t)]
     out: list[Finding] = []
-    af = setting(s, "af") if settings_read(s) else None
+    af = valid_af(setting(s, "af")) if settings_read(s) else None
     if af is not None:
-        budget = 1.0 / (1.0 + float(af))
+        budget = 1.0 / (1.0 + af)
         evidence.append(f"airtime budget (af {fmt_num(af)}): {fmt_pct(budget)}")
         if tx > budget - BUDGET_SLACK:
             out.append(finding(

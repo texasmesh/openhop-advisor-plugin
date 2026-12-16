@@ -58,7 +58,8 @@ _CS_REASON = {
     "timeout": "timed out", "connect": "no connection", "tls": "secure connection failed",
     "not_public": "address not allowed", "not_corescope": "not a CoreScope server",
     "too_large": "reply too large", "invalid_url": "address not valid",
-    "budget": "call budget used up", "review cancelled": "review cancelled",
+    "budget": "call budget used up", "server_error": "server error",
+    "review cancelled": "review cancelled",
 }
 
 
@@ -332,17 +333,22 @@ def link_asymmetry(s: Snapshot) -> list[Finding]:
         key, snr = hex_prefix(r.get("prefix")), num(r.get("snr_db"), *SNR_RANGE)
         if key is not None and snr is not None:
             heard.setdefault(key, snr)
-    pairs: dict[str, tuple[float, float]] = {}
-    for o in dict_rows(cs.get("observers"), OUTSIDE_LIST_MAX):
-        key, b = hex_prefix(o.get("prefix")), num(o.get("snr_db"), *SNR_RANGE)
-        if key in heard and b is not None and key not in pairs:
-            pairs[key] = (heard[key], b)
+    # "X hears the target": the analytics heard-by median for X when there is one (a 7-day
+    # median per observer), else the health average for X.
+    pairs: dict[str, tuple[float, float, str]] = {}
+    for field, value, how in (("heard_by", "median_snr_db", "heard-by median"),
+                              ("observers", "snr_db", "observer average")):
+        for o in dict_rows(cs.get(field), OUTSIDE_LIST_MAX):
+            key, b = hex_prefix(o.get("prefix")), num(o.get(value), *SNR_RANGE)
+            if key in heard and b is not None and key not in pairs:
+                pairs[key] = (heard[key], b, how)
     if len(pairs) < ASYMMETRY_PAIRS:
         return out
-    diff = statistics.median(b - a for a, b in pairs.values())
+    pairs = {key: pairs[key] for key in heard if key in pairs}     # the repeater's order
+    diff = statistics.median(b - a for a, b, _ in pairs.values())
     tag = source_tag(s, "corescope")
-    evidence = [f"{key[:8]}: it hears {fmt_num(a, 2)} dB, is heard at {fmt_num(b, 2)} dB {tag}"
-                for key, (a, b) in list(pairs.items())[:10]]
+    evidence = [f"{key[:8]}: it hears {fmt_num(a, 2)} dB, is heard at {fmt_num(b, 2)} dB"
+                f" ({how}) {tag}" for key, (a, b, how) in list(pairs.items())[:10]]
     evidence.append(f"median (heard at − hears): {fmt_num(diff, 1)} dB over {len(pairs)} links")
     sources = ["repeater", "corescope"]
     basis = "rule of thumb: median 6 dB over at least 3 two-way links"

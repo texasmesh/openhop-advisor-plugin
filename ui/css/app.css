@@ -455,6 +455,10 @@ details[open] > summary.ph-head { border-bottom: 1px solid var(--line); border-r
 .ev-t.live { color: var(--amber-ink); }
 .ev-t.warn { color: var(--amber-ink); } .ev-t.bad { color: var(--fault-ink); }
 .ev-skipped .ev-title, .ev-note .ev-title { color: var(--ink-2); }
+.ev-retrying .ev-reply { color: var(--amber-ink); }
+.ev-neutral, .ev-neutral .ev-title, .ev-neutral .ev-reply { color: var(--muted); }
+.ev-neutral .ev-code { background: transparent; padding-left: 0; }
+.rv-zero { color: var(--ok-ink); font-size: var(--t1); margin: var(--s2) 0 0; }
 
 /* The learned board. */
 .board { display: grid; gap: var(--s2); }

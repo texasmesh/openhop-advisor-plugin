@@ -10,6 +10,7 @@ import math
 
 from ..contracts import Finding, Snapshot
 from .common import (
+    valid_af,
     as_bool, band_limit, finding, fmt_num, fmt_version, fw_before, fw_version, is_admin,
     radio_tuple, setting, setting_lost, settings_read,
 )
@@ -251,10 +252,15 @@ def flood_advert(s: Snapshot) -> list[Finding]:
 def duty_cycle(s: Snapshot) -> list[Finding]:
     if not settings_read(s):
         return []
-    af = _read(s, "af")
-    if af is None:
+    raw = _read(s, "af")
+    if raw is None:
         return _unknown("duty-cycle", "af")
-    af = float(af)
+    af = valid_af(raw)
+    if af is None:
+        return [finding("duty-cycle", "unknown", "af reading out of range",
+                        "The repeater reported an airtime factor the firmware can't hold"
+                        " (it allows 0 to 99), so the duty-cycle check was skipped.",
+                        evidence=["af: " + str(raw)[:12]], basis="CommonRadioPrefs.cpp set af")]
     radio = radio_tuple(setting(s, "radio")) or radio_tuple(s.get("ours"))
     freq = radio[0] if radio else None
     limit = band_limit(freq)

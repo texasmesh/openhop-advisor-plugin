@@ -70,7 +70,7 @@ Then enable **Advisor**.
 3. Choose the sampling window and the kind of review (guest, or admin to check settings), type the password, and start.
 4. Read the findings, starting with **Start here**.
 
-[docs/GUIDE.md](docs/GUIDE.md) walks through each step and what to do when one fails.
+[The user guide (docs/USING.md)](docs/USING.md) walks through each step and what to do when one fails.
 
 ## Limits
 
@@ -81,7 +81,13 @@ Each review uses the mesh, so Advisor limits itself.
 - At most 6 reviews an hour.
 - At most one review per repeater every 10 minutes.
 
-If you turn on CoreScope, Advisor also limits what it asks of it: at most 6 calls per review and 30 per hour, plus up to 10 an hour for the **Test** button and 40 an hour overall. Answers are cached in memory for 10 minutes.
+**No wait for local repeaters.** If Advisor's companion has a known direct route with 0 hops to the repeater, the 10-minute wait and the 6-an-hour cap don't apply; instead, local reviews are capped at 20 an hour, because a repeater with no stored path back to Advisor can still flood its replies. Advisor's service checks the route itself from the companion's stored route, never from the page. One review at a time and the 45-request cap still apply. A repeater's first review counts normally, because its route isn't known yet.
+
+**Retries.** A request that gets no answer is retried after 1 s, then 2 s (at most twice), and only when the route to the repeater is known, so a retry goes direct and never floods the mesh. Every attempt counts toward the 45 requests. The login and the access-removal steps keep their own handling. A phase stops early after 3 requests in a row fail all their retries.
+
+If you turn on CoreScope, Advisor also limits what it asks of it: at most 10 calls per review and 30 per hour, plus up to 10 an hour for the **Test** button and 40 an hour overall. Answers are cached in memory for 10 minutes. A timeout, connection failure or server error (HTTP 5xx) is retried after 0.5 s, then 1 s (at most twice per lookup) inside the 20-second budget, and each attempt counts as a call. A connection that still fails stops the lookups; a slow or failing endpoint moves on to the next.
+
+CoreScope answers are shown plainly. "Nothing on record" (for example no noise history because the repeater doesn't report as an observer, or no battery history) is a neutral note, not a failure, and a lookup skipped because the call budget is used shows as "not needed". Heard-by data is used per observer, for example "heard by 1 observer, median +12 dB, 6009 packets", and link asymmetry prefers each observer's median SNR.
 
 ## Data it keeps
 

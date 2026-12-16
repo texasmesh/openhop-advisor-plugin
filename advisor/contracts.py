@@ -368,6 +368,9 @@ class CoreScopeContext(TypedDict):
     noise_history: Optional[list[dict]]         # observer metrics: [{"t", "dbm"}] (<= 400)
     battery: Optional[list[dict]]               # [{"t", "mv"}] (<= 400)
     clock: Optional[dict]                       # {"median_skew_s", "drift_s_per_day"}
+    heard_by: Optional[list[dict]]              # 0.0.4, analytics heardBy per observer:
+                                                # [{"prefix": 12 hex, "name", "count",
+                                                #   "median_snr_db"}] (<= 200)
     relay: Optional[dict]                       # context only: {"count_24h", "observers"}
 
 
@@ -381,14 +384,14 @@ class CoreScopeContext(TypedDict):
 CORESCOPE_INSTANCES: tuple[str, ...] = ("scope.txme.sh", "analyzer.meshtexas.org")
 CORESCOPE_TIMEOUT_S = 8.0
 CORESCOPE_BODY_MAX = 1 << 20
-CORESCOPE_PER_REVIEW, CORESCOPE_PER_HOUR = 6, 30
+CORESCOPE_PER_REVIEW, CORESCOPE_PER_HOUR = 10, 30     # 0.0.4: 6 -> 10 to leave room for retries
 CORESCOPE_TEST_MIN_GAP_S, CORESCOPE_TEST_PER_HOUR = 10.0, 10
 CORESCOPE_GLOBAL_PER_HOUR = 40
 CORESCOPE_CACHE_S = 600.0
 CORESCOPE_REVIEW_BUDGET_S = 20.0
 CORESCOPE_ERRORS: tuple[str, ...] = (
     "not_public", "connect", "tls", "timeout", "not_corescope", "too_large", "not_found",
-    "invalid_url", "budget")
+    "invalid_url", "budget", "server_error")      # server_error (0.0.4): HTTP 5xx
 # kind -> path template; {key} is a validated 64-hex pubkey. Priority order for a review.
 CORESCOPE_PATHS: dict[str, str] = {
     "health": "/api/nodes/{key}/health",
@@ -419,3 +422,52 @@ MESHLENS_NODES_MAX = 2000
 # Config (page-owned): "context": {"meshlens": bool, "corescope": {"enabled": bool, "url": str}}
 CONTEXT_DEFAULTS = {"meshlens": True, "corescope": {"enabled": False, "url": ""}}
 REBOOT_RECENT_S = 6 * 3600       # fix 7
+
+
+# ======================================================================================
+# 0.0.4-beta: zero-hop exemption, retries with exponential backoff
+# ======================================================================================
+
+class Route(TypedDict):
+    """The companion's stored route to a contact (CMD_GET_CONTACT_BY_KEY, out_path_len).
+
+    out_path_len 0xFF = unknown (requests flood); otherwise hops = out_path_len & 63 and
+    hash_size = (out_path_len >> 6) + 1. Requests go direct whenever the route is known."""
+    known: bool
+    hops: Optional[int]
+    hash_size: Optional[int]
+
+
+def route_is_zero_hop(route: Optional["Route"]) -> bool:
+    """A known direct route with no relays: requests and replies stay on the local channel."""
+    return bool(route) and route["known"] and route["hops"] == 0
+
+
+# Zero-hop targets (verified by the service from the companion's route at prepare/review
+# time, never from the page) are exempt from MIN_SECONDS_BETWEEN_SAME_TARGET and
+# MAX_REVIEWS_PER_HOUR, but have their own cap ZERO_HOP_REVIEWS_PER_HOUR (a repeater with no
+# stored path back to Advisor floods its replies, so "local" is not guaranteed). One review
+# at a time and MAX_MESH_REQUESTS_PER_REVIEW still apply.
+# A review whose target route is unknown at start counts as before.
+
+# CoreScope retries: categories retried, delay before retry n (n = 1, 2) is
+# CORESCOPE_RETRY_BASE_S * 2 ** (n - 1), at most CORESCOPE_RETRIES per lookup, inside
+# CORESCOPE_REVIEW_BUDGET_S; every attempt counts against the per-review/hour/global budgets.
+CORESCOPE_RETRYABLE: tuple[str, ...] = ("timeout", "connect", "server_error")
+CORESCOPE_RETRY_BASE_S, CORESCOPE_RETRIES = 0.5, 2
+
+# Mesh retries: a request that times out is retried after MESH_RETRY_BASE_S * 2 ** (n - 1)
+# (1 s, then 2 s), at most MESH_RETRIES times, only while the route is known (direct, so a
+# retry never floods), each attempt counting against MAX_MESH_REQUESTS_PER_REVIEW. The
+# MAX_CONSECUTIVE_TIMEOUTS phase abort counts requests that failed after all retries.
+MESH_RETRY_BASE_S, MESH_RETRIES = 1.0, 2
+ZERO_HOP_REVIEWS_PER_HOUR = 20
+# Retries and the A11 window (0.0.4 review fix): only a request flagged as a retry
+# (companion methods' retry=True) may skip the window, and only if it repeats exactly what
+# timed out. When such a retry is answered, it is itself recorded as unanswered and the
+# window is re-armed, because the repeater's reply to the retry may still be in flight.
+
+# Events for a retry: the failed attempt is finished with state "retrying" and reply
+# "no answer, retrying in <n> s"; the retry is a new event whose title ends " (retry n of 2)".
+# "Nothing on record" answers use state "answered" with a neutral reply (never "failed");
+# lookups not asked because the call budget is used are "skipped" with reply "not needed".

@@ -27,8 +27,8 @@ import pytest
 
 from advisor import corescope
 from advisor.corescope import (
-    CoreScope, CoreScopeBudget, CoreScopeError, canonical_instance, is_public, path_for,
-    to_context)
+    CoreScope, CoreScopeBudget, CoreScopeError, canonical_instance, describe_heard_by, is_public,
+    path_for, to_context)
 
 FIXTURES = Path(__file__).parent / "fixtures" / "corescope"
 KEY = "dddd9b0a1c2e3f405162738495a6b7c8d9e0f1a2b3c4d5e6f708192a3b4c5d6e"
@@ -289,7 +289,13 @@ def test_404_is_none(serve):
 
 @pytest.mark.parametrize("respond,cat", [
     (reply("", status="302 Found", extra="Location: https://127.0.0.1/\r\n"), "not_corescope"),
-    (reply("{}", status="500 Internal Server Error"), "not_corescope"),
+    (reply("{}", status="500 Internal Server Error"), "server_error"),
+    (reply("<html></html>", status="502 Bad Gateway", ctype="text/html"), "server_error"),
+    (reply("", status="503 Service Unavailable"), "server_error"),
+    (reply("{}", status="599 Odd"), "server_error"),
+    (reply("{}", status="429 Too Many Requests"), "not_corescope"),
+    (reply("{}", status="600 Odd"), "not_corescope"),
+    (reply("{}", status="499 Odd"), "not_corescope"),
     (reply(b"\x1f\x8b", extra="Content-Encoding: gzip\r\n"), "not_corescope"),
     (reply("<html></html>", ctype="text/html"), "not_corescope"),
     (reply("{}", ctype="application/jsonp"), "not_corescope"),
@@ -401,17 +407,17 @@ def offline(clock):
     return cs
 
 
-def test_seventh_review_call_is_over_budget():
+def test_one_call_over_the_review_budget_is_refused():
+    per = corescope.CORESCOPE_PER_REVIEW
     cs = offline(Clock())
-    kinds = ["health", "reach", "neighbors", "analytics", "observer_metrics", "battery"]
-    for kind in kinds:
-        fetch(cs, kind)
+    for i in range(per):
+        fetch(cs, "health", f"{i:064x}")
     assert cs.budget_left("review") == 0
     assert category(cs, "clock_skew") == "budget"
-    assert fetch(cs, "health") == {"path": path_for("health", KEY)}     # cached: free
+    assert fetch(cs, "health", f"{0:064x}") == {"path": path_for("health", f"{0:064x}")}  # cached
     cs.begin_review()
-    assert cs.budget_left("review") == 6
-    assert len(cs.paths) == 6
+    assert cs.budget_left("review") == per
+    assert len(cs.paths) == per
 
 
 def test_thirty_review_calls_per_hour():
@@ -472,10 +478,11 @@ def test_budget_is_shared_by_every_client_that_gets_it():
     # the per-review count is the client's (the review's), the hourly one the budget's
     a, b = offline(clock), offline(clock)
     a.budget = b.budget = budget
-    for kind in ["health", "reach", "neighbors", "analytics", "observer_metrics", "battery"]:
-        fetch(a, kind)
-    assert a.budget_left("review") == 0 and b.budget_left("review") == 6
-    assert len(budget.stamps()["review"]) == 6
+    per = corescope.CORESCOPE_PER_REVIEW
+    for i in range(per):
+        fetch(a, "health", f"{i:064x}")
+    assert a.budget_left("review") == 0 and b.budget_left("review") == per
+    assert len(budget.stamps()["review"]) == per
 
 
 def test_budget_stamps_round_trip_and_are_vetted():
@@ -489,8 +496,9 @@ def test_budget_stamps_round_trip_and_are_vetted():
     again = CoreScopeBudget(clock=clock, stamps=saved[-1])
     assert again.left("test") == 0                      # within 10 s of the last Test
     clock.t += 10
-    assert again.left("test") == 9 and again.left("review", 0) == 6
-    assert again.left("review", 6) == 0 and again.left("review", 5) == 1
+    per = corescope.CORESCOPE_PER_REVIEW
+    assert again.left("test") == 9 and again.left("review", 0) == per
+    assert again.left("review", per) == 0 and again.left("review", per - 1) == 1
     junk = {"review": [1015.0, "x", True, None, float("nan"), float("inf"), 10**400, -1,
                        1015.0 - 3600 * 2, 1015.0 + 3600 * 2], "test": "nope", "other": [1.0]}
     assert CoreScopeBudget(clock=clock, stamps=junk).stamps() == {"review": [1015.0],
@@ -560,7 +568,7 @@ def test_fetch_rejects_misuse():
                               ("health", KEY, "other"), ("../x", KEY, "review")]:
         with pytest.raises(ValueError):
             fetch(cs, kind, key, bucket)
-    assert cs.paths == [] and cs.budget_left("review") == 6
+    assert cs.paths == [] and cs.budget_left("review") == corescope.CORESCOPE_PER_REVIEW
 
 
 # --- C3: static check -------------------------------------------------------------------------
@@ -590,8 +598,14 @@ def test_to_context_from_recorded_shapes():
         {"prefix": "0011aabbccdd", "name": "South Obs", "count": 9, "avg_snr_db": None,
          "distance_km": None}]
     assert ctx["links"] == {"bidirectional": 2, "total": 3}
-    assert ctx["heard_trend"] == {"recent_median_snr_db": 0.0, "earlier_median_snr_db": 3.5,
-                                  "count": 40}
+    # Only North Obs has recent/earlier medians; the real Liberty Hill row (nulls) doesn't.
+    assert ctx["heard_trend"] == {"recent_median_snr_db": 4.0, "earlier_median_snr_db": 8.0,
+                                  "count": 30}
+    # heard_by: every row with a hex id and a median SNR (no SNR and "c0ffee" are dropped)
+    assert ctx["heard_by"] == [
+        {"prefix": "a9cded6a7826", "name": "Liberty Hill - txme.sh", "count": 6009,
+         "median_snr_db": 12.0},
+        {"prefix": "ab12cd34ef56", "name": "North Obs", "count": 30, "median_snr_db": 6.0}]
     def utc(s):
         return float(calendar.timegm(time.strptime(s, "%Y-%m-%dT%H:%M:%S")))
 
@@ -617,7 +631,7 @@ def test_to_context_everything_missing():
     ctx = to_context("scope.txme.sh", {})
     assert ctx == {"instance": "scope.txme.sh", "observers": None, "neighbours": None,
                    "links": None, "heard_trend": None, "noise_history": None, "battery": None,
-                   "clock": None, "relay": None}
+                   "clock": None, "relay": None, "heard_by": None}
     assert to_context("scope.txme.sh", {k: None for k in corescope.CORESCOPE_PATHS}) == ctx
 
 
@@ -634,7 +648,13 @@ def test_to_context_hostile_values():
                                      "distance_km": -1, "name": 7}, "junk", None, 5]},
         "reach": {"links": "many"},
         "analytics": {"heardBy": [{"recentMedianSnr": 1, "earlierMedianSnr": 2,
-                                   "count": 10**12}]},
+                                   "count": 10**12}]
+                      + [{"observer_id": f"{i:064X}", "observer_name": bidi, "count": True,
+                          "medianSnr": 3} for i in range(300)]
+                      + [{"observer_id": "zz" * 32, "medianSnr": 1},
+                         {"observer_id": KEY, "medianSnr": 41},
+                         {"observer_id": KEY, "medianSnr": "5"},
+                         {"observer_id": KEY, "medianSnr": float("nan")}]},
         "observer_metrics": {"metrics": [{"timestamp": f"2026-12-{1 + i % 28:02d}T00:00:00Z",
                                           "noise_floor": -100 - i % 20} for i in range(1000)]
                             + [{"timestamp": "2026-12-15T00:00:00Z", "noise_floor": 5}]},
@@ -651,10 +671,39 @@ def test_to_context_hostile_values():
                                   "avg_snr_db": None, "distance_km": None}]
     assert ctx["links"] is None
     assert ctx["heard_trend"]["count"] == 0
+    assert len(ctx["heard_by"]) == 200
+    assert all(r["count"] == 0 and r["median_snr_db"] == 3.0 and len(r["name"]) <= 32
+               and "\u202e" not in r["name"] and re.fullmatch("[0-9a-f]{12}", r["prefix"])
+               for r in ctx["heard_by"])
     assert len(ctx["noise_history"]) == 400
     assert all(-160 <= p["dbm"] <= 0 and p["t"] > 0 for p in ctx["noise_history"])
     assert ctx["battery"] is None and ctx["clock"] is None and ctx["relay"] is None
     assert to_context("scope.txme.sh", {"health": [1, 2], "reach": "x"})["observers"] is None
+
+
+def test_heard_by_needs_a_list():
+    for bad in ({"a": 1}, "x", None, 5):
+        assert to_context("scope.txme.sh", {"analytics": {"heardBy": bad}})["heard_by"] is None
+    ctx = to_context("scope.txme.sh", {"analytics": {"heardBy": []}})
+    assert ctx["heard_by"] == [] and ctx["heard_trend"] is None
+
+
+def test_describe_heard_by():
+    ctx = to_context("scope.txme.sh", _fixtures())
+    assert describe_heard_by(ctx) == "heard by 2 observers, median +9 dB, 6039 packets"
+    one = dict(ctx, heard_by=ctx["heard_by"][:1])
+    assert describe_heard_by(one) == "heard by 1 observer, median +12 dB, 6009 packets"
+    rows = [{"prefix": "a" * 12, "name": "x", "count": 1, "median_snr_db": -2.5},
+            {"prefix": "b" * 12, "name": "y", "count": 0, "median_snr_db": "bad"}]
+    assert describe_heard_by(dict(ctx, heard_by=rows)) == \
+        "heard by 1 observer, median -2.5 dB, 1 packet"
+    assert describe_heard_by(dict(ctx, heard_by=[{"median_snr_db": 0.0, "count": 2}])) == \
+        "heard by 1 observer, median 0 dB, 2 packets"
+    for empty in (None, [], [{"median_snr_db": None}], "x"):
+        assert describe_heard_by(dict(ctx, heard_by=empty)) is None
+    assert describe_heard_by(to_context("scope.txme.sh", {})) is None
+    # neutral text: no remote names ever
+    assert "Liberty" not in describe_heard_by(ctx) and "North" not in describe_heard_by(ctx)
 
 
 def test_to_context_never_raises_on_random_shapes():
@@ -670,10 +719,12 @@ def test_to_context_never_raises_on_random_shapes():
             return [junk(depth + 1) for _ in range(rnd.randint(0, 4))]
         keys = ["observers", "neighbors", "links", "heardBy", "metrics", "samples", "node",
                 "observer_id", "avgSnr", "pubkey", "timestamp", "noise_floor", "battery_mv",
-                "recentMedianSnr", "earlierMedianSnr", "count", "bidir", "medianSkewSec"]
+                "recentMedianSnr", "earlierMedianSnr", "count", "bidir", "medianSkewSec",
+                "medianSnr", "observer_name"]
         return {rnd.choice(keys): junk(depth + 1) for _ in range(rnd.randint(0, 5))}
 
     for _ in range(500):
         raw = {k: junk() for k in corescope.CORESCOPE_PATHS}
         ctx = to_context("scope.txme.sh", raw)
         json.dumps(ctx, allow_nan=False)
+        assert describe_heard_by(ctx) is None or describe_heard_by(ctx).startswith("heard by")

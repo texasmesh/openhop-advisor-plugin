@@ -397,3 +397,13 @@ def position(node: Any) -> Optional[tuple[float, float]]:
     if lat is None or lon is None or (lat == 0 and lon == 0):
         return None
     return lat, lon
+
+
+def valid_af(value) -> "float | None":
+    """An airtime factor the firmware can hold: 0-9 via `set af`, up to 99 via `set dutycycle 1`
+    (CommonRadioPrefs.cpp). Anything else (negative, huge, not a number) is unusable."""
+    try:
+        af = float(value)
+    except (TypeError, ValueError):
+        return None
+    return af if 0.0 <= af <= 99.0 else None

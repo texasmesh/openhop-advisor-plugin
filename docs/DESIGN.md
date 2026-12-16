@@ -597,3 +597,38 @@ Accepted risks: the CoreScope operator sees the homelab IP and review timing; `/
 publishes slow request paths (CoreScope's design; disclosed); an openHop session can repoint the
 instance (it can already export keys); community-observer data can be wrong (bounded by C9);
 a reboot within 5 s of `setperm` restores the ACL entry (caught by the next review's checks).
+
+---
+
+## Revision 4 (0.0.4-beta, after code and security review): retries, zero-hop, limits
+
+Owner requests (2026-12-16): no wait between reviews of a local zero-hop repeater; automatic
+retries with exponential backoff (CoreScope kept "failing"). Diagnosis first: CoreScope
+answered every call since 0.0.3; the "failures" were a dropped `heardBy` (parsed per observer
+now) and wording that made "nothing on record" and budget skips read as errors.
+
+Overrides:
+- **A12 (limits).** Reviews of a target the service has verified as a direct zero-hop
+  neighbour (companion's stored route: known, 0 hops; never the page's word) skip the
+  10-minute same-repeater wait and the 6/hour cap, and count instead against
+  ZERO_HOP_REVIEWS_PER_HOUR = 20, because a repeater with no stored path back to Advisor
+  floods its replies (firmware REPLY_ROUTE_FLOOD), so "local" isn't guaranteed. A route that
+  stops being zero-hop between prepare and start is limit-checked before the login. One
+  review at a time and the 45-request cap are unchanged. The page treats limits as hints.
+- **A12 (phase abort).** A phase stops after MAX_CONSECUTIVE_TIMEOUTS requests in a row that
+  failed after all their retries (up to 3 × 3 transmissions); every transmission still counts
+  against the 45 cap.
+- **Mesh retries.** A timed-out request is retried after 1 s, then 2 s (at most 2), only on a
+  known (direct) route, only with budget left for the first attempts still planned; login and
+  cleanup steps keep their own handling.
+- **A11 (late replies) with retries.** Only a request flagged as a retry may skip the
+  late-reply window, and only if it repeats exactly what timed out. When it is answered it is
+  itself recorded as unanswered (Revision 2 quiet window) and the window is re-armed, because
+  the repeater's reply to the retry may still be in flight. Found by both reviews: without
+  this, settings reads could shift by one row with plausible values, and a duplicate status
+  reply could reach the confirming login.
+- **C6.** Up to 10 CoreScope calls per review (was 6), retries included; 30/hour, 40/hour
+  global unchanged. Retries: timeout, connect, server_error (HTTP 5xx), after 0.5 s then 1 s,
+  only within the 20 s wall budget. A connection still failing after retries stops the lookups.
+- **Wording.** "Nothing on record" answers are neutral; budget skips say "not needed" only when
+  every charged lookup was answered, else "call budget used up".

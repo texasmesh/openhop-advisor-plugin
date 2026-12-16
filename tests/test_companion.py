@@ -210,13 +210,16 @@ def test_a11_messages_queued_before_the_send_are_discarded():
     run(t)
 
 
-def test_a11_late_status_push_is_not_given_to_the_next_status():
+def test_a11_late_status_push_may_answer_an_identical_status_retry():
+    """0.0.4: a status retry asks the same question, so the late reply to the timed-out
+    request is an acceptable answer (it arrives within seconds); whichever comes first wins.
+    Different questions still can't take each other's replies (CLI test below)."""
     async def t(fake, c):
         fake.script[fc.STATUS] = lambda p: [fc.sent()]
         assert await c.status(T) is None
         fake.push(fc.status_push(b"late"))
         fake.script[fc.STATUS] = lambda p: [fc.sent(), fc.status_push(b"fresh")]
-        assert await c.status(T) == b"fresh"
+        assert await c.status(T) in (b"late", b"fresh")
     run(t)
 
 
@@ -330,6 +333,44 @@ def test_ensure_contact_adds_when_missing_and_reports_table_full():
         with pytest.raises(CompanionError, match="contact table full"):
             await c.ensure_contact(OTHER.hex(), "Other")
         assert c.mesh_requests == 0
+    run(t)
+
+
+@pytest.mark.parametrize("value,want", [
+    (0xFF, {"known": False, "hops": None, "hash_size": None}),
+    (0x00, {"known": True, "hops": 0, "hash_size": 1}),
+    (0x42, {"known": True, "hops": 2, "hash_size": 2}),
+    (0xC1, {"known": False, "hops": None, "hash_size": None}),
+])
+def test_contact_route_parses_out_path_len(value, want):
+    async def t(fake, c):
+        fake.set_route(TARGET, value)
+        assert await c.contact_route(T) == want
+        assert c.mesh_requests == 0 and fake.mesh_frames() == []
+    run(t)
+
+
+def test_contact_route_unknown_by_default_and_none_when_not_found():
+    async def t(fake, c):
+        assert await c.contact_route(T) is None
+        await c.ensure_contact(T, "Hilltop")
+        assert await c.contact_route(T) == {"known": False, "hops": None, "hash_size": None}
+        assert contracts.route_is_zero_hop(await c.contact_route(T)) is False
+        with pytest.raises(ValueError):
+            await c.contact_route("zz")
+        assert c.mesh_requests == 0 and fake.mesh_frames() == []
+    run(t)
+
+
+def test_contact_route_learned_after_login():
+    async def t(fake, c):
+        fc.Repeater(fake, route_after_login=0)
+        await c.ensure_contact(T, "Hilltop")
+        assert (await c.contact_route(T))["known"] is False
+        assert (await c.login_blank(T))["outcome"] == "not_admin"
+        route = await c.contact_route(T)
+        assert route == {"known": True, "hops": 0, "hash_size": 1}
+        assert contracts.route_is_zero_hop(route)
     run(t)
 
 
@@ -533,3 +574,142 @@ def test_last_login_server_time_set_on_success_only(monkeypatch):
         assert c.last_login_server_time == {T: 1_800_000_001}
     run(t)
     assert AdvisorCompanion("127.0.0.1", 1).last_login_server_time == {}
+
+
+def test_identical_cli_retry_skips_the_late_reply_window():
+    """0.0.4: a retry of the same command may take the late reply to the first attempt (it
+    answers the same question), so it isn't held back for the A11 window."""
+    async def t(fake, c):
+        cli_replies(fake, reply=lambda text: None)
+        assert await c.cli(T, "get tx") is None
+        timed_out_at = time.monotonic()
+        cli_replies(fake)
+        assert await c.cli(T, "get tx", retry=True) == "> get tx"
+        sends = [at for p, at in zip(fake.received, fake.received_at) if p[0] == fc.SEND_TXT]
+        assert sends[1] - timed_out_at < REPLY_S * 0.5
+    run(t)
+
+
+def test_a_different_cli_command_after_a_timeout_still_waits():
+    async def t(fake, c):
+        cli_replies(fake, reply=lambda text: None)
+        assert await c.cli(T, "get tx") is None
+        assert await c.cli(T, "get tx", retry=True) is None  # identical retry: no wait, lost
+        timed_out_at = time.monotonic()
+        cli_replies(fake)
+        assert await c.cli(T, "get repeat") == "> get repeat"
+        sends = [at for p, at in zip(fake.received, fake.received_at) if p[0] == fc.SEND_TXT]
+        assert sends[2] - timed_out_at >= REPLY_S * 0.9     # a different question waits
+    run(t)
+
+
+def test_identical_status_retry_skips_the_window_but_login_still_waits():
+    async def t(fake, c):
+        fake.script[fc.STATUS] = lambda p: [fc.sent()]      # status: no reply
+        assert await c.status(T) is None
+        t0 = time.monotonic()
+        assert await c.status(T, retry=True) is None
+        assert time.monotonic() - t0 < REPLY_S * 1.5        # one wait (its own), no window
+    run(t)
+
+
+def test_an_unflagged_identical_cli_still_waits_the_window():
+    """Only a request the caller flags as a retry may skip."""
+    async def t(fake, c):
+        cli_replies(fake, reply=lambda text: None)
+        assert await c.cli(T, "get tx") is None
+        timed_out_at = time.monotonic()
+        cli_replies(fake)
+        assert await c.cli(T, "get tx") == "> get tx"
+        sends = [at for p, at in zip(fake.received, fake.received_at) if p[0] == fc.SEND_TXT]
+        assert sends[1] - timed_out_at >= REPLY_S * 0.9
+    run(t)
+
+
+def test_a_non_retry_status_after_a_status_timeout_waits_the_window():
+    async def t(fake, c):
+        fake.script[fc.STATUS] = lambda p: [fc.sent()]
+        assert await c.status(T) is None
+        timed_out_at = time.monotonic()
+        assert await c.status(T) is None                    # a new sample, not a retry
+        sends = [at for p, at in zip(fake.received, fake.received_at) if p[0] == fc.STATUS]
+        assert sends[1] - timed_out_at >= REPLY_S * 0.9
+        # A status retry doesn't let telemetry skip its own (separate) window either.
+        fake.script[fc.TELEMETRY] = lambda p: [fc.sent()]
+        assert await c.telemetry(T) is None
+        timed_out_at = time.monotonic()
+        assert await c.telemetry(T, retry=True) is None     # identical retry: skips
+        assert await c.status(T, retry=True) is None        # status window ran out: no skip
+        tele = [at for p, at in zip(fake.received, fake.received_at) if p[0] == fc.TELEMETRY]
+        assert tele[1] - timed_out_at < REPLY_S * 0.5
+    run(t)
+
+
+def test_a_retry_answered_by_the_late_reply_cannot_answer_the_next_command():
+    """Review blocker (0.0.4): A times out, its late reply answers the retry, and the
+    repeater's reply to the retry itself arrives after a different command B is sent. B must
+    not take A's text: the answered retry re-arms the window, so B waits it out and drains."""
+    async def t(fake, c):
+        latencies = iter([0.45, 0.15, 0.15, 0.15])
+
+        def answer(p):
+            text = p[13:].decode("ascii")
+            reply = {"get tx": "> 22", "get flood.max": "> 64"}[text]
+
+            def arrive(r=reply):
+                fake.inbox.append(fc.msg_v3(r))
+                return [fc.MSG_WAITING]
+            return [fc.sent(fake.take_tag()), fc.Call(next(latencies), arrive)]
+        fake.script[fc.SEND_TXT] = answer
+        assert await c.cli(T, "get tx") is None
+        await asyncio.sleep(0.05)
+        assert await c.cli(T, "get tx", retry=True) == "> 22"     # A's late reply
+        answered_at = time.monotonic()
+        assert c.unanswered_at[T] >= answered_at - 0.05         # its own reply may come
+        assert await c.cli(T, "get flood.max") == "> 64"        # never "> 22"
+        sends = [at for p, at in zip(fake.received, fake.received_at) if p[0] == fc.SEND_TXT]
+        assert sends[2] - answered_at >= REPLY_S * 0.9          # waited the re-armed window
+    run(t)
+
+
+def test_an_answered_skipped_status_retry_counts_as_unanswered():
+    """The service's quiet window before a confirming login must cover the retry's own reply,
+    still in flight when the earlier attempt's late reply answered it."""
+    async def t(fake, c):
+        replies = iter([0.45, None, None])
+
+        def answer(p):
+            delay = next(replies)
+            if delay is None:
+                return [fc.sent()]
+            return [fc.sent(), fc.Later(delay, fc.status_push(fc.status_raw()))]
+        fake.script[fc.STATUS] = answer
+        assert await c.status(T) is None
+        first = c.unanswered_at[T]
+        assert await c.status(T, retry=True) is not None
+        answered_at = time.monotonic()
+        assert first < c.unanswered_at[T] <= answered_at
+        assert c.last_unanswered_at == c.unanswered_at[T]
+        assert c.unanswered_at[T] >= answered_at - 0.05
+        # A further (non-retry) status waits the re-armed window.
+        t0 = time.monotonic()
+        assert await c.status(T) is None
+        sends = [at for p, at in zip(fake.received, fake.received_at) if p[0] == fc.STATUS]
+        assert sends[2] - t0 >= REPLY_S * 0.5
+    run(t)
+
+
+def test_a_cancelled_skipped_retry_leaves_the_window_armed():
+    async def t(fake, c):
+        cli_replies(fake, reply=lambda text: None)
+        assert await c.cli(T, "get tx") is None
+        task = asyncio.ensure_future(c.cli(T, "get tx", retry=True))
+        await asyncio.sleep(0.1)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        cancelled_at = time.monotonic()
+        assert await c.cli(T, "get tx", retry=True) is None  # nothing skippable left: waits
+        sends = [at for p, at in zip(fake.received, fake.received_at) if p[0] == fc.SEND_TXT]
+        assert sends[2] - cancelled_at >= REPLY_S * 0.5
+    run(t)

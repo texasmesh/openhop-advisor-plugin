@@ -59,8 +59,8 @@ def sent(tag=0, timeout_ms=1000, flood=1):
     return bytes([6, flood]) + struct.pack("<II", tag, timeout_ms)
 
 
-def contact(key=TARGET):
-    return bytes([3]) + key + bytes(147 - 32)
+def contact(key=TARGET, out_path_len=0xFF):
+    return bytes([3]) + key + bytes([2, 0, out_path_len]) + bytes(147 - 35)
 
 
 def msg_v3(text, *, pk=TARGET, txt_type=1, ts=0):
@@ -95,6 +95,7 @@ class FakeCompanion:
         self.script = {}
         self.inbox = []                     # queued message frames for SYNC_NEXT_MESSAGE
         self.contacts = set()
+        self.route_len = {}                 # key -> stored out_path_len (default 0xFF, unknown)
         self.received = []                  # every payload the client sent, in order
         self.received_at = []               # time.monotonic() of each
         self.next_tag = 0x1000
@@ -123,6 +124,11 @@ class FakeCompanion:
     def mesh_frames(self):
         return [p for p in self.received if p[0] in MESH]
 
+    def set_route(self, key, out_path_len):
+        """Store a route for a contact (adds it), as openHop does when it learns a path."""
+        self.contacts.add(key)
+        self.route_len[key] = out_path_len
+
     def take_tag(self):
         self.next_tag += 1
         return self.next_tag
@@ -136,9 +142,13 @@ class FakeCompanion:
         if code == GET_TIME:
             return [bytes([9]) + struct.pack("<I", int(time.time()))]
         if code == GET_CONTACT:
-            return [contact(payload[1:33])] if payload[1:33] in self.contacts else [ERR_NOT_FOUND]
+            key = payload[1:33]
+            if key not in self.contacts:
+                return [ERR_NOT_FOUND]
+            return [contact(key, self.route_len.get(key, 0xFF))]
         if code == ADD_CONTACT:
             self.contacts.add(payload[1:33])
+            self.route_len[payload[1:33]] = payload[35] if len(payload) > 35 else 0xFF
             return [OK]
         if code == SYNC:
             return [self.inbox.pop(0) if self.inbox else NO_MORE]
@@ -240,14 +250,19 @@ class Repeater:
     ``hold_status``: the same misread without timing: status replies are held back (never
     answered in time) and the next login to this repeater gets one of them as its answer
     before its real one, every time.
+    ``route_after_login``: the out_path_len the companion stores for this repeater once its
+    login is answered (openHop learning the path); None leaves the route unknown.
     ``silent`` holds command codes (or "cli:<text>") left unanswered; ``close_after`` drops
-    the connection on that mesh request (1-based, like a hijack).
+    the connection on that mesh request (1-based, like a hijack). ``drop`` holds
+    ``(code, n)``: the n-th request (1-based) with that command code is left unanswered.
+    ``lose``: called with the command code of every request but the login; True leaves it
+    unanswered (a test decides, e.g. from its event log, which attempts are lost).
     """
 
     def __init__(self, fake, *, key=TARGET, admin=False, guest_ok=True, setperm_works=True,
                  firmware="v1.19.0-abc", neighbours=5, settings=None, close_after=None,
                  spurious_login_fail=False, late_status_s=None, login_delay_s=0.01,
-                 reply_ts=0, hold_status=False):
+                 reply_ts=0, hold_status=False, route_after_login=None, lose=None):
         self.fake = fake
         self.key = key
         self.admin = admin
@@ -270,7 +285,11 @@ class Repeater:
         self.misparsed = 0                  # late status replies read as a login answer
         self.drop_owner = 0                 # leave this many owner info requests unanswered
         self.hold_status = hold_status
+        self.route_after_login = route_after_login   # out_path_len stored when a login is answered
         self.held = []                      # status replies held for the next login
+        self.drop = set()                   # (code, n): leave the n-th request of code silent
+        self.seen_code = {}                 # code -> requests seen with it
+        self.lose = lose
         for code in MESH:
             fake.script[code] = self._answer
 
@@ -284,10 +303,14 @@ class Repeater:
             return [CLOSE]
         tag = self.fake.take_tag()
         out = [sent(tag, self.fake.timeout_ms)]
+        self.seen_code[code] = self.seen_code.get(code, 0) + 1
+        lost = (code, self.seen_code[code]) in self.drop
+        if self.lose is not None and code != LOGIN:
+            lost = lost or bool(self.lose(code))
         if code == SEND_TXT:
             text = p[13:].decode("ascii")
             self.cli_seen.append(text)
-            if code in self.silent or ("cli:" + text) in self.silent:
+            if lost or code in self.silent or ("cli:" + text) in self.silent:
                 return out
             if text.startswith("setperm "):
                 if self.setperm_works:
@@ -299,7 +322,7 @@ class Repeater:
                 self.fake.inbox.append(msg_v3(reply, pk=self.key, ts=self.reply_ts))
                 out.append(MSG_WAITING)
             return out
-        if code in self.silent:
+        if lost or code in self.silent:
             return out
         if code == LOGIN:
             if self.admin:
@@ -328,6 +351,8 @@ class Repeater:
                 if self.login_pending is not token:
                     return []               # openHop already gave a misread answer
                 self.login_pending = None
+                if self.route_after_login is not None:
+                    self.fake.set_route(self.key, self.route_after_login)
                 return [push]
             out.append(Call(self.login_delay_s, real))
             return out

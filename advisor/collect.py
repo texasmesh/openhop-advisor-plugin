@@ -1,12 +1,21 @@
 """One review session over Advisor's own companion -> a snapshot (docs/DESIGN.md "collect").
 
 The caller makes the ``AdvisorCompanion`` (with the review's budget) and closes it; collect
-opens it, makes sure the target is a contact, then reads, in order: login, owner info (retried
-once), telemetry, neighbours, status sample 1, settings (admin only), and the remaining status
+opens it, makes sure the target is a contact, then reads, in order: login, owner info,
+telemetry, neighbours, status sample 1, settings (admin only), and the remaining status
 samples spread over the window. Each step is independent: one that fails is listed in
 ``missing`` and the rest carry on. ``Hijacked`` and ``BudgetExceeded`` end the session early
 with what was read so far; so does ``cancel``. Within a phase of many requests (neighbour
-pages, settings, samples) MAX_CONSECUTIVE_TIMEOUTS timeouts in a row skip the rest of it.
+pages, settings, samples) MAX_CONSECUTIVE_TIMEOUTS requests in a row that got no answer, even
+after their retries, skip the rest of it.
+
+Retries (0.0.4): every mesh request but the login is retried when it gets no answer, after
+MESH_RETRY_BASE_S * 2 ** (n - 1) (1 s, then 2 s), at most MESH_RETRIES times, and only when
+(a) the companion's stored route to the target is known, so the retry goes direct and never
+floods, and (b) the budget left after it still covers every first attempt planned for the
+rest of the review, so retries spend only spare budget and never end the session early.
+A retry of a status, telemetry or CLI request is sent with ``retry=True``, the only kind of
+request that may skip the companion's late-reply window (companion.py, "Retries (0.0.4)").
 
 Every exchange is also an event in the review's ``EventLog`` (Revision 3: the live view), with
 its title, why and takeaway from ``STEP_TEXT``; what has been learned so far goes on the
@@ -31,6 +40,8 @@ from .companion import AdvisorCompanion, BudgetExceeded, CompanionError, Hijacke
 from .contracts import (
     CLI_READS,
     MAX_CONSECUTIVE_TIMEOUTS,
+    MESH_RETRIES,
+    MESH_RETRY_BASE_S,
     NEIGHBOURS_MAX_PAGES,
     NEIGHBOURS_PER_PAGE,
     REQ_OWNER_INFO,
@@ -52,6 +63,9 @@ logger = logging.getLogger(__name__)
 
 # Tests shrink the wait between status samples with this; 1.0 in the plugin.
 SAMPLE_SPACING_SCALE = 1.0
+# Tests shrink the wait before a retry with this; 1.0 in the plugin (the event text keeps
+# the real 1 s / 2 s).
+RETRY_DELAY_SCALE = 1.0
 _PROGRESS_TICK_S = 5.0          # progress is reported at least this often while sampling
 
 ACL_ROLES = {0: "guest", 1: "read_only", 2: "read_write", 3: "admin"}
@@ -105,12 +119,6 @@ STEP_TEXT: dict[str, dict[str, str]] = {
         "takeaway": "Firmware {fw}",
         "none": "No answer to the owner info request",
     },
-    "owner.retry": {
-        "title": "Ask for the owner info again",
-        "why": "One more try: the first request got no answer",
-        "takeaway": "Firmware {fw}",
-        "none": "No answer again: the firmware version comes from ver, if admin",
-    },
     "telemetry": {
         "title": "Read battery and temperature",
         "why": "Base telemetry only; a location is never kept",
@@ -134,12 +142,6 @@ STEP_TEXT: dict[str, dict[str, str]] = {
         "why": "It decides which settings this firmware has",
         "takeaway": "Firmware {fw}",
         "none": "No answer to ver",
-    },
-    "ver.retry": {
-        "title": "Read the firmware version again (ver)",
-        "why": "One more try: the first ver got no answer",
-        "takeaway": "Firmware {fw}",
-        "none": "No answer again: the settings can't be read this time",
     },
     "setperm": {
         "title": "Remove Advisor's access",
@@ -256,17 +258,20 @@ class _Stop(Exception):
 
 
 class _Phase:
-    """Counts timeouts in a row within one phase, from the companion's own counter."""
+    """Counts requests in a row within one phase that got no answer after all their retries
+    (not single timeouts: a request answered on a retry resets it)."""
 
-    def __init__(self, comp: AdvisorCompanion):
-        self.comp = comp
-        self.base = comp.consecutive_timeouts
+    def __init__(self) -> None:
+        self.failed = 0
+
+    def answered(self) -> None:
+        self.failed = 0
+
+    def unanswered(self) -> None:
+        self.failed += 1
 
     def exhausted(self) -> bool:
-        n = self.comp.consecutive_timeouts
-        if n < self.base:           # an answer reset the companion's counter
-            self.base = 0
-        return n - self.base >= MAX_CONSECUTIVE_TIMEOUTS
+        return self.failed >= MAX_CONSECUTIVE_TIMEOUTS
 
 
 def empty_snapshot(*, pubkey: str, name: str, window_s: int, role: str) -> Snapshot:
@@ -303,6 +308,7 @@ async def collect(comp: AdvisorCompanion, *, pubkey: str, name: str, window_s: i
                   on_not_admin: Optional[Callable[[], Awaitable[Any]]] = None,
                   events: Optional[EventLog] = None,
                   on_role: Optional[Callable[[str], None]] = None,
+                  on_contact: Optional[Callable[[], Awaitable[Any]]] = None,
                   ) -> tuple[Snapshot, dict]:
     """Run one review session. Returns (snapshot, facts).
 
@@ -315,6 +321,8 @@ async def collect(comp: AdvisorCompanion, *, pubkey: str, name: str, window_s: i
     ``events`` gets one event per exchange (phases login, identify, neighbours, settings and
     counters, which it also moves along) and the learned board's provisional items.
     ``on_role`` is told the role the login answered with, as soon as it answers.
+    ``on_contact`` is awaited once the target is a contact, before the login (nothing has been
+    sent to the mesh yet); an exception from it propagates like one from ``ensure_contact``.
 
     Raises CompanionError (incl. Hijacked / NotLoopback) only when the session can't start:
     the companion doesn't open or won't take the target as a contact.
@@ -346,11 +354,23 @@ async def collect(comp: AdvisorCompanion, *, pubkey: str, name: str, window_s: i
             raise _Stop()
 
     # ---- events
-    def ev_start(phase: str, step_id: str, text: str, request: str, **fmt: Any) -> int:
-        seq = log.start(phase, step_id, "repeater", step_text(text, "title", **fmt),
+    def ev_start(phase: str, step_id: str, text: str, request: str, *, retry: int = 0,
+                 **fmt: Any) -> int:
+        title = step_text(text, "title", **fmt) or ""
+        if retry:
+            title += " (retry %d of %d)" % (retry, MESH_RETRIES)
+        seq = log.start(phase, step_id, "repeater", title,
                         why=step_text(text, "why"), request=request)
         inflight.append(seq)
         return seq
+
+    def finish(seq: int, state: str, **kw: Any) -> None:
+        """``log.finish`` that never breaks the review: an event no longer in the log is
+        only logged (the event log is a view, not the review)."""
+        try:
+            log.finish(seq, state, **kw)
+        except KeyError:
+            logger.warning("event %d no longer in the log; not finished", seq)
 
     def ev_end(seq: int, state: str, text: str, *, reply: Optional[str] = None,
                topic: Optional[str] = None, **fmt: Any) -> None:
@@ -359,14 +379,79 @@ async def collect(comp: AdvisorCompanion, *, pubkey: str, name: str, window_s: i
             takeaway = step_text(text, "takeaway", **fmt)
         elif state in ("no_answer", "retrying"):
             takeaway = step_text(text, "none")
-        log.finish(seq, state, reply=reply, topic=topic, takeaway=takeaway)
+        finish(seq, state, reply=reply, topic=topic, takeaway=takeaway)
         if seq in inflight:
             inflight.remove(seq)
 
     def ev_abort(state: str = "failed") -> None:
         for seq in inflight:
-            log.finish(seq, state)
+            finish(seq, state)
         inflight.clear()
+
+    # ---- one mesh request, with its retries
+    n_samples = samples_for(window_s)
+    _STAGES = ("owner", "telemetry", "neighbours", "status", "settings", "samples")
+
+    def gated_reads() -> int:
+        """Settings reads after ver that the firmware known so far may have."""
+        return sum(1 for r in CLI_READS if r["command"] != "ver"
+                   and (fw[0] is None or r["since"] <= fw[0]))
+
+    def planned_after(stage: str) -> int:
+        """First attempts still planned in the stages after ``stage``, at most: every
+        neighbour page, and (admin) ver and every setting the firmware known so far may have."""
+        per = {"owner": 1, "telemetry": 1, "neighbours": NEIGHBOURS_MAX_PAGES, "status": 1,
+               "settings": 1 + gated_reads() if facts["admin"] else 0,
+               "samples": n_samples - 1}
+        return sum(per[s] for s in _STAGES[_STAGES.index(stage) + 1:])
+
+    async def may_retry(stage: str, within: int) -> bool:
+        """A retry is sent only with budget to spare for every first attempt still planned
+        (``within``: those left in this stage), and only on a known route (direct, never a
+        flood). The route is read from the companion: local, no airtime, no budget."""
+        if comp.request_budget - comp.mesh_requests <= planned_after(stage) + within:
+            return False
+        try:
+            route = await comp.contact_route(pubkey)
+        except (Hijacked, BudgetExceeded):
+            raise
+        except CompanionError as exc:
+            logger.info("route read failed (%s): not retrying", type(exc).__name__)
+            return False
+        return bool(route) and route["known"]
+
+    async def attempt(request: Callable[[bool], Awaitable[Any]], *, phase: str, step_id: str,
+                      text: str, req: str, stage: str, within: int = 0,
+                      track: Optional[_Phase] = None, **fmt: Any) -> tuple[Any, int]:
+        """Send ``request(retry)`` (a mesh request returning None on no answer; ``retry`` is
+        True on the attempts after the first), retrying it with exponential backoff (see the
+        module docstring). Returns (result, seq): on an answer the last attempt's event is
+        still open for the caller to finish; on no answer it is finished "no_answer" here.
+        ``track`` counts the request for its phase's abort."""
+        n = 0
+        while True:
+            check_cancel()
+            seq = ev_start(phase, step_id, text, req, retry=n, **fmt)
+            result = await request(n > 0)
+            if result is not None:
+                if track is not None:
+                    track.answered()
+                return result, seq
+            if n >= MESH_RETRIES or not await may_retry(stage, within):
+                ev_end(seq, "no_answer", text)
+                if track is not None:
+                    track.unanswered()
+                return None, seq
+            delay = MESH_RETRY_BASE_S * 2 ** n
+            ev_end(seq, "retrying", text, reply="no answer, retrying in %g s" % delay)
+            n += 1
+            try:
+                await asyncio.wait_for(cancel.wait(), delay * RETRY_DELAY_SCALE)
+            except asyncio.TimeoutError:
+                pass
+            if cancel.is_set():         # the retry is never sent: "retrying" was untrue
+                finish(seq, "no_answer", reply="no answer")
+                raise _Stop()
 
     async def step(name_: str, fn) -> None:
         report(name_)
@@ -387,6 +472,8 @@ async def collect(comp: AdvisorCompanion, *, pubkey: str, name: str, window_s: i
     snap["ours"] = info["radio"]
     report("contact")
     await comp.ensure_contact(pubkey, name)
+    if on_contact is not None:
+        await on_contact()
 
     # ---- the steps
     async def login() -> None:
@@ -422,14 +509,9 @@ async def collect(comp: AdvisorCompanion, *, pubkey: str, name: str, window_s: i
 
     async def owner() -> None:
         log.phase("identify", "running")
-        data, seq, attempt = None, 0, "owner"
-        for attempt in ("owner", "owner.retry"):        # fix 2: retried once
-            check_cancel()
-            seq = ev_start("identify", attempt, attempt, "owner info request")
-            data = await comp.binary(pubkey, bytes([REQ_OWNER_INFO]))
-            if data is not None:
-                break
-            ev_end(seq, "retrying" if attempt == "owner" else "no_answer", attempt)
+        data, seq = await attempt(lambda _retry: comp.binary(pubkey, bytes([REQ_OWNER_INFO])),
+                                  phase="identify", step_id="owner", text="owner",
+                                  req="owner info request", stage="owner")
         if data is None:
             miss("owner")
             return
@@ -439,7 +521,7 @@ async def collect(comp: AdvisorCompanion, *, pubkey: str, name: str, window_s: i
         snap["firmware"]["text"] = text
         fw[0] = parse_version(text) if text else None
         snap["firmware"]["version"] = fw[0]
-        ev_end(seq, "answered", attempt, topic="settings",
+        ev_end(seq, "answered", "owner", topic="settings",
                reply="owner info: firmware %s%s" % (
                    fmt_version(fw[0]), ", owner details" if parsed["info"] else ""),
                fw=fmt_version(fw[0]))
@@ -448,12 +530,11 @@ async def collect(comp: AdvisorCompanion, *, pubkey: str, name: str, window_s: i
                       key="firmware")
 
     async def telemetry() -> None:
-        check_cancel()
         log.phase("identify", "running")
-        seq = ev_start("identify", "telemetry", "telemetry", "telemetry request (base)")
-        data = await comp.telemetry(pubkey)
+        data, seq = await attempt(lambda retry: comp.telemetry(pubkey, retry=retry),
+                                  phase="identify", step_id="telemetry", text="telemetry",
+                                  req="telemetry request (base)", stage="telemetry")
         if data is None:
-            ev_end(seq, "no_answer", "telemetry")
             miss("telemetry")
             return
         snap["telemetry"] = parse_lpp(data)
@@ -471,7 +552,7 @@ async def collect(comp: AdvisorCompanion, *, pubkey: str, name: str, window_s: i
 
     async def neighbours() -> None:
         log.phase("neighbours", "running")
-        phase = _Phase(comp)
+        phase = _Phase()
         rows: list = []
         total: Optional[int] = None
         offset = 0
@@ -480,11 +561,18 @@ async def collect(comp: AdvisorCompanion, *, pubkey: str, name: str, window_s: i
             check_cancel()
             if phase.exhausted():
                 break
-            seq = ev_start("neighbours", "neighbours.page%d" % (page + 1), "neighbours",
-                           "neighbours request from row %d" % offset, page=page + 1)
-            data = await comp.binary(pubkey, build_neighbours_request(offset, os.urandom(4)))
+            # pages that may follow this one: all of them until the table size is known
+            more = NEIGHBOURS_MAX_PAGES - 1 - page
+            if total is not None:
+                more = min(more, -(-max(0, total - offset - NEIGHBOURS_PER_PAGE)
+                                   // NEIGHBOURS_PER_PAGE))
+            data, seq = await attempt(
+                lambda _retry, at=offset: comp.binary(pubkey, build_neighbours_request(
+                    at, os.urandom(4))),
+                phase="neighbours", step_id="neighbours.page%d" % (page + 1),
+                text="neighbours", req="neighbours request from row %d" % offset,
+                stage="neighbours", within=more, track=phase, page=page + 1)
             if data is None:
-                ev_end(seq, "no_answer", "neighbours")
                 break
             try:
                 total, page_rows = parse_neighbours(data)
@@ -514,8 +602,6 @@ async def collect(comp: AdvisorCompanion, *, pubkey: str, name: str, window_s: i
         log.phase("neighbours", "done", result="%d neighbours%s" % (
             total, "" if complete else " (some pages missing)"))
 
-    n_samples = samples_for(window_s)
-
     def learn_samples() -> None:
         fields = [x["fields"] for x in snap["status"]]
         noise = [f["noise_floor"] for f in fields if f.get("noise_floor") not in (None, 0)]
@@ -538,12 +624,14 @@ async def collect(comp: AdvisorCompanion, *, pubkey: str, name: str, window_s: i
                     (rb - ra) / minutes, (sb - sa) / minutes),  # type: ignore[operator]
                     ["repeater"], key="rate")
 
-    async def sample(k: int) -> bool:
-        seq = ev_start("counters", "status.%d" % k, "status", "status request",
-                       n=k, total=n_samples)
-        raw = await comp.status(pubkey)
+    async def sample(k: int, track: Optional[_Phase] = None) -> bool:
+        raw, seq = await attempt(lambda retry: comp.status(pubkey, retry=retry),
+                                 phase="counters",
+                                 step_id="status.%d" % k, text="status", req="status request",
+                                 stage="status" if k == 1 else "samples",
+                                 within=0 if k == 1 else n_samples - k, track=track,
+                                 n=k, total=n_samples)
         if raw is None:
-            ev_end(seq, "no_answer", "status")
             return False
         fields = parse_status(raw, fw[0])
         snap["status"].append({"t": time.time(), "fields": fields})
@@ -564,25 +652,23 @@ async def collect(comp: AdvisorCompanion, *, pubkey: str, name: str, window_s: i
             miss("status")
 
     async def read_ver() -> Optional[str]:
-        for attempt in ("ver", "ver.retry"):
-            check_cancel()
-            seq = ev_start("settings", "cli.ver", attempt, "ver")
-            reply = await comp.cli(pubkey, "ver")
-            if reply is not None:
-                try:
-                    parsed = parse_cli_value("text", reply)
-                except ParseError:
-                    parsed = None
-                ev_end(seq, "answered", attempt, topic="settings", reply=reply,
-                       fw=fmt_version(parse_version(parsed) if parsed else None))
-                return reply
-            ev_end(seq, "retrying" if attempt == "ver" else "no_answer", attempt)
-        return None
+        reply, seq = await attempt(lambda retry: comp.cli(pubkey, "ver", retry=retry),
+                                   phase="settings",
+                                   step_id="cli.ver", text="ver", req="ver",
+                                   stage="settings", within=gated_reads())
+        if reply is not None:
+            try:
+                parsed = parse_cli_value("text", reply)
+            except ParseError:
+                parsed = None
+            ev_end(seq, "answered", "ver", topic="settings", reply=reply,
+                   fw=fmt_version(parse_version(parsed) if parsed else None))
+        return reply
 
     async def settings() -> None:
         report("ver")
         log.phase("settings", "running")
-        phase = _Phase(comp)
+        phase = _Phase()
         reads = [r for r in CLI_READS if r["command"] != "ver"]
         got = [0]
 
@@ -628,12 +714,14 @@ async def collect(comp: AdvisorCompanion, *, pubkey: str, name: str, window_s: i
                                                         MAX_CONSECUTIVE_TIMEOUTS))
                     return
                 key = read["key"]
-                seq = ev_start("settings", "cli." + key, "cli." + key, read["command"])
-                reply = await comp.cli(pubkey, read["command"])
+                reply, seq = await attempt(
+                    lambda retry, c=read["command"]: comp.cli(pubkey, c, retry=retry),
+                    phase="settings",
+                    step_id="cli." + key, text="cli." + key, req=read["command"],
+                    stage="settings", within=len(reads) - i - 1, track=phase)
                 value = None
                 if reply is None:
                     lose(key)
-                    ev_end(seq, "no_answer", "cli." + key)
                 else:
                     try:
                         value = parse_cli_value(read["parse"], reply)
@@ -665,7 +753,7 @@ async def collect(comp: AdvisorCompanion, *, pubkey: str, name: str, window_s: i
         log.phase("counters", "running")
         interval = window_s / (n_samples - 1) * SAMPLE_SPACING_SCALE
         span = interval * (n_samples - 1)
-        phase = _Phase(comp)
+        phase = _Phase()
         gone = False
         for k in range(1, n_samples):
             due = t1[0] + k * interval
@@ -685,7 +773,7 @@ async def collect(comp: AdvisorCompanion, *, pubkey: str, name: str, window_s: i
             if phase.exhausted():
                 gone = True
                 break
-            if not await sample(k + 1):
+            if not await sample(k + 1, phase):
                 gone = True
         if gone:
             miss("samples")
