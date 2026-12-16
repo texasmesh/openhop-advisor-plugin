@@ -455,6 +455,9 @@ def route_is_zero_hop(route: Optional["Route"]) -> bool:
 # CORESCOPE_REVIEW_BUDGET_S; every attempt counts against the per-review/hour/global budgets.
 CORESCOPE_RETRYABLE: tuple[str, ...] = ("timeout", "connect", "server_error")
 CORESCOPE_RETRY_BASE_S, CORESCOPE_RETRIES = 0.5, 2
+# 1.0.0: lookups whose timeouts aren't retried (context only, and slow on large instances:
+# a retried 8 s /reach timeout used most of the 20 s budget in the 0.0.4 live test).
+CORESCOPE_NO_TIMEOUT_RETRY: tuple[str, ...] = ("reach", "node")
 
 # Mesh retries: a request that times out is retried after MESH_RETRY_BASE_S * 2 ** (n - 1)
 # (1 s, then 2 s), at most MESH_RETRIES times, only while the route is known (direct, so a
