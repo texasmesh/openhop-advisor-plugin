@@ -253,13 +253,16 @@ class Repeater:
     ``route_after_login``: the out_path_len the companion stores for this repeater once its
     login is answered (openHop learning the path); None leaves the route unknown.
     ``silent`` holds command codes (or "cli:<text>") left unanswered; ``close_after`` drops
-    the connection on that mesh request (1-based, like a hijack).
+    the connection on that mesh request (1-based, like a hijack). ``drop`` holds
+    ``(code, n)``: the n-th request (1-based) with that command code is left unanswered.
+    ``lose``: called with the command code of every request but the login; True leaves it
+    unanswered (a test decides, e.g. from its event log, which attempts are lost).
     """
 
     def __init__(self, fake, *, key=TARGET, admin=False, guest_ok=True, setperm_works=True,
                  firmware="v1.19.0-abc", neighbours=5, settings=None, close_after=None,
                  spurious_login_fail=False, late_status_s=None, login_delay_s=0.01,
-                 reply_ts=0, hold_status=False, route_after_login=None):
+                 reply_ts=0, hold_status=False, route_after_login=None, lose=None):
         self.fake = fake
         self.key = key
         self.admin = admin
@@ -284,6 +287,9 @@ class Repeater:
         self.hold_status = hold_status
         self.route_after_login = route_after_login   # out_path_len stored when a login is answered
         self.held = []                      # status replies held for the next login
+        self.drop = set()                   # (code, n): leave the n-th request of code silent
+        self.seen_code = {}                 # code -> requests seen with it
+        self.lose = lose
         for code in MESH:
             fake.script[code] = self._answer
 
@@ -297,10 +303,14 @@ class Repeater:
             return [CLOSE]
         tag = self.fake.take_tag()
         out = [sent(tag, self.fake.timeout_ms)]
+        self.seen_code[code] = self.seen_code.get(code, 0) + 1
+        lost = (code, self.seen_code[code]) in self.drop
+        if self.lose is not None and code != LOGIN:
+            lost = lost or bool(self.lose(code))
         if code == SEND_TXT:
             text = p[13:].decode("ascii")
             self.cli_seen.append(text)
-            if code in self.silent or ("cli:" + text) in self.silent:
+            if lost or code in self.silent or ("cli:" + text) in self.silent:
                 return out
             if text.startswith("setperm "):
                 if self.setperm_works:
@@ -312,7 +322,7 @@ class Repeater:
                 self.fake.inbox.append(msg_v3(reply, pk=self.key, ts=self.reply_ts))
                 out.append(MSG_WAITING)
             return out
-        if code in self.silent:
+        if lost or code in self.silent:
             return out
         if code == LOGIN:
             if self.admin:
