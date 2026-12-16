@@ -2,7 +2,7 @@
   "schema": 1,
   "id": "advisor",
   "name": "Advisor",
-  "version": "0.0.3-beta",
+  "version": "0.0.4-beta",
   "description": "Reviews a MeshCore repeater you operate over the mesh and suggests settings to change. Advice only; never sees your password or changes the repeater.",
   "runtime": {
     "type": "python",

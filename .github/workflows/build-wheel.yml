@@ -59,6 +59,9 @@ jobs:
       - name: Run tests
         run: python -m pytest -q
 
+      - name: Check site docs
+        run: python scripts/check_site_docs.py
+
       - name: Resolve release tag
         id: release
         shell: bash

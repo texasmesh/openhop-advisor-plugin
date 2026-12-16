@@ -4,7 +4,7 @@
 
 New:
 
-- **No wait for local repeaters.** When Advisor's companion has a known direct route with 0 hops to the repeater, the 10-minute wait per repeater and the 6-reviews-per-hour cap no longer apply, since everything stays on the local channel. The service checks the route itself, never from the page. One review at a time and the 45-message cap still apply, and a repeater's first review counts normally.
+- **No wait for local repeaters.** When Advisor's companion has a known direct route with 0 hops to the repeater, the 10-minute wait per repeater and the 6-reviews-per-hour cap no longer apply; local reviews have their own cap of 20 an hour instead (a repeater with no stored path back to Advisor can still flood its replies). The service checks the route itself, never from the page. One review at a time and the 45-message cap still apply, and a repeater's first review counts normally.
 - **Automatic retries.** A mesh request with no answer is retried after 1 s, then 2 s (at most twice), only when the route is known so it never floods. Every attempt counts toward the 45-message limit. A phase stops early after 3 requests in a row fail all their retries.
 - The live view shows retried exchanges as "retrying" rows followed by "(retry n of 2)" rows.
 - CoreScope timeouts, connection failures and server errors (HTTP 5xx) are retried after 0.5 s, then 1 s, inside the 20-second budget.
@@ -20,6 +20,8 @@ Fixed:
 
 - Reviews of a repeater next to Advisor's companion are no longer held up by waits meant for repeaters far away over the mesh.
 - A single lost request no longer drops a step; it is retried first.
+- A retry that took the late reply to an earlier attempt could leave the retry's own reply in flight, where it could answer the next, different request (settings shifted by one row). Found in review before release; retries now re-arm the late-reply window.
+- A reported airtime factor outside 0-99 no longer crashes the duty-cycle and transmit-load checks.
 - CoreScope heard-by data was dropped and shown as "no heard-by data" whenever CoreScope had no week-on-week trend for the repeater; the per-observer counts and SNR are now read.
 
 ## 0.0.3-beta

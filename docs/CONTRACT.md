@@ -31,7 +31,8 @@ ui/                        index.html, icon.png, css/, js/, fonts/
 tests/                     openhop_fake.py (plugin manager fake), fake_companion.py, test_*.py
 scripts/                   set_version.py, catalogue_entry.py, check_wheel_ui.py, make_sbom.py
 .github/workflows/         build-wheel.yml
-docs/                      CONTRACT.md (this), DESIGN.md, GUIDE.md, CATALOGUE.md
+docs/                      USING.md (user guide, on openbot.party), site.json, ATTRIBUTION.md,
+                           CONTRACT.md (this), DESIGN.md, GUIDE.md (developer notes), CATALOGUE.md
 ```
 
 ## Runtime environment (given by openHop)
