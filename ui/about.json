@@ -2,8 +2,8 @@
   "schema": 1,
   "name": "Advisor",
   "id": "advisor",
-  "version": "1.0.0",
-  "repository": "zfouts/openhop-advisor-plugin",
+  "version": "1.0.1",
+  "repository": "texasmesh/openhop-advisor-plugin",
   "summary": "Advisor reviews a MeshCore repeater you operate, over the mesh, and tells you what to change: noise floor, channel load, neighbours, delays, flood limits, duty cycle and more, with the commands to run. It uses its own openHop companion (bound to 127.0.0.1, never advertises). Reviews are guest by default; an admin review for settings is opt-in, and afterwards Advisor removes its own access. It never changes configuration, never sees your password, and contacts nothing outside openHop and the mesh unless you turn on CoreScope (off by default). It shows every step of a review as it happens, and can add optional context from Mesh Lens (local) and CoreScope.",
   "copyright": "Copyright (c) 2026 openhop-advisor-plugin contributors",
   "license": {
@@ -13,19 +13,19 @@
   "links": [
     {
       "label": "Source code",
-      "url": "https://github.com/zfouts/openhop-advisor-plugin"
+      "url": "https://github.com/texasmesh/openhop-advisor-plugin"
     },
     {
       "label": "Releases",
-      "url": "https://github.com/zfouts/openhop-advisor-plugin/releases"
+      "url": "https://github.com/texasmesh/openhop-advisor-plugin/releases"
     },
     {
       "label": "Changelog",
-      "url": "https://github.com/zfouts/openhop-advisor-plugin/blob/main/CHANGELOG.md"
+      "url": "https://github.com/texasmesh/openhop-advisor-plugin/blob/main/CHANGELOG.md"
     },
     {
       "label": "Report an issue",
-      "url": "https://github.com/zfouts/openhop-advisor-plugin/issues"
+      "url": "https://github.com/texasmesh/openhop-advisor-plugin/issues"
     }
   ],
   "services": [
@@ -78,7 +78,7 @@
       "name": "Advisor logo",
       "version": "",
       "license": "MIT",
-      "url": "https://github.com/zfouts/openhop-advisor-plugin/blob/main/docs/logo.png",
+      "url": "https://github.com/texasmesh/openhop-advisor-plugin/blob/main/docs/logo.png",
       "kind": "artwork",
       "notes": "ui/icon.png and docs/logo.png. Provided by the project owner; part of this project, under its license."
     },
@@ -112,7 +112,7 @@
     },
     {
       "text": "openhop-plugin-starter, the template this plugin was made from.",
-      "url": "https://github.com/zfouts/openhop-plugin-starter"
+      "url": "https://github.com/texasmesh/openhop-plugin-starter"
     },
     {
       "text": "Inspiration: the Repeater Tuning Advisor at meshcore.nexus/tuner. No code or data from it is used (it publishes no licence); its ideas were checked against the firmware source and several were corrected.",
@@ -123,6 +123,6 @@
   "sbom": {
     "format": "CycloneDX 1.5",
     "components": 2,
-    "url": "https://github.com/zfouts/openhop-advisor-plugin/releases/download/v1.0.0/sbom.cdx.json"
+    "url": "https://github.com/texasmesh/openhop-advisor-plugin/releases/download/v1.0.1/sbom.cdx.json"
   }
 }

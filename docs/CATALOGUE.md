@@ -4,10 +4,10 @@ A catalogue is a list of plugins that a Repeater can browse and install from. Th
 
 Examples:
 
-- [zfouts/opencatalog](https://github.com/zfouts/opencatalog), a catalogue repository.
-- [the openCatalog plugin](https://github.com/zfouts/openhop-opencatalog-plugin), which shows such a catalogue on a Repeater.
+- [texasmesh/opencatalog](https://github.com/texasmesh/opencatalog), a catalogue repository.
+- [the openCatalog plugin](https://github.com/texasmesh/openhop-opencatalog-plugin), which shows such a catalogue on a Repeater.
 
-Anyone can run their own catalogue by forking `zfouts/opencatalog`. Each catalogue has its own rules for what it accepts, so read the one you are submitting to. This guide does not describe any catalogue's policy.
+Anyone can run their own catalogue by forking `texasmesh/opencatalog`. Each catalogue has its own rules for what it accepts, so read the one you are submitting to. This guide does not describe any catalogue's policy.
 
 ## 1. Release your plugin
 
@@ -61,4 +61,4 @@ An entry is pinned: it names one exact `version`, the `wheel_url` it is download
 
 ## The catalogue's owner decides
 
-A catalogue's owner decides which entries are accepted and which versions people can install from it. Being released on GitHub does not list you, and a catalogue can decline or remove an entry. If you want full control of distribution, fork `zfouts/opencatalog` and run your own. See the openCatalog plugin's README for how a Repeater is pointed at a catalogue.
+A catalogue's owner decides which entries are accepted and which versions people can install from it. Being released on GitHub does not list you, and a catalogue can decline or remove an entry. If you want full control of distribution, fork `texasmesh/opencatalog` and run your own. See the openCatalog plugin's README for how a Repeater is pointed at a catalogue.

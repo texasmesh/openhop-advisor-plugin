@@ -188,7 +188,7 @@ def test_components_skip_tooling_and_add_bundled_and_meshkit(sbom):
     assert set(comps) == {"dep-a", "dep-c", "dep-d", "meshkit", "Michroma"}
     assert [c["name"] for c in sbom["components"]] == sorted(comps, key=str.lower)
     meshkit = comps["meshkit"]
-    assert meshkit["purl"] == f"pkg:github/zfouts/openhop-meshkit@{MESHKIT_COMMIT}"
+    assert meshkit["purl"] == f"pkg:github/texasmesh/openhop-meshkit@{MESHKIT_COMMIT}"
     assert meshkit["type"] == "library"
     assert meshkit["licenses"] == [{"expression": "MIT"}]
     assert {"name": "openhop:kind", "value": "vendored-code"} in meshkit["properties"]
@@ -216,7 +216,7 @@ def test_dependencies_follow_markers_and_extras(sbom):
     root = "pkg:pypi/demo-plugin@1.2.3%2Bedge.4"
     assert graph[root] == sorted([
         "pkg:pypi/dep-a@1.0", "pkg:pypi/dep-c@2.0",
-        f"pkg:github/zfouts/openhop-meshkit@{MESHKIT_COMMIT}", "bundled:font:michroma"])
+        f"pkg:github/texasmesh/openhop-meshkit@{MESHKIT_COMMIT}", "bundled:font:michroma"])
     assert graph["pkg:pypi/dep-a@1.0"] == []                     # python_version < "3"
     assert graph["pkg:pypi/dep-c@2.0"] == ["pkg:pypi/dep-d@3.0"]  # via dep-c[fast]
     assert set(graph) == {root} | {c["bom-ref"] for c in sbom["components"]}

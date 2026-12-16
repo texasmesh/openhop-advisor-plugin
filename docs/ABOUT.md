@@ -52,7 +52,7 @@ text = "Provided as is, with no warranty… Not affiliated with or endorsed by t
 ```
 
 Vendored meshkit is added automatically from `<pkg>/_vendor/meshkit/VENDORED.json`
-(name, version, source commit, license MIT, url https://github.com/zfouts/openhop-meshkit).
+(name, version, source commit, license MIT, url https://github.com/texasmesh/openhop-meshkit).
 Don't list it by hand.
 
 ## Generated (by `scripts/make_about.py`, in CI and locally)
@@ -66,7 +66,7 @@ Don't list it by hand.
      application, version, purl `pkg:pypi/<dist>@<version>`); `components` = each installed dist
      except pip, setuptools and wheel (type library, purl, licenses, externalReferences website),
      plus every `[[bundled]]` entry and the vendored meshkit (type library; purl
-     `pkg:github/zfouts/openhop-meshkit@<commit>`); `dependencies` = from each dist's Requires-Dist;
+     `pkg:github/texasmesh/openhop-meshkit@<commit>`); `dependencies` = from each dist's Requires-Dist;
    - is deterministic (sorted, no timestamps other than `metadata.timestamp` = the
      SOURCE_DATE_EPOCH or the commit time).
 2. `scripts/make_about.py --sbom sbom.cdx.json --out ui/about.json`: merges `about/about.toml`, the

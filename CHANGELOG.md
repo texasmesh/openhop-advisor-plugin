@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.0.1
+
+Repository moved to github.com/texasmesh; links updated. Catalogue category is now monitoring. No functional change.
+
 ## 1.0.0
 
 Fixed, from the 0.0.4-beta live test:

@@ -58,8 +58,8 @@ openHop plugins aren't sandboxed and run as the same operating-system user as op
 
 Either:
 
-- Install **Advisor** from the [openCatalog plugin](https://github.com/zfouts/openhop-opencatalog-plugin), which reads the [zfouts/opencatalog](https://github.com/zfouts/opencatalog) catalogue; or
-- Download `openhop_advisor_plugin-<version>-py3-none-any.whl` from the [Releases page](https://github.com/zfouts/openhop-advisor-plugin/releases) and upload it with **Install** on the repeater's **Plugins** page.
+- Install **Advisor** from the [openCatalog plugin](https://github.com/texasmesh/openhop-opencatalog-plugin), which reads the [texasmesh/opencatalog](https://github.com/texasmesh/opencatalog) catalogue; or
+- Download `openhop_advisor_plugin-<version>-py3-none-any.whl` from the [Releases page](https://github.com/texasmesh/openhop-advisor-plugin/releases) and upload it with **Install** on the repeater's **Plugins** page.
 
 Then enable **Advisor**.
 

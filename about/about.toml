@@ -8,19 +8,19 @@ license = "MIT"
 
 [[links]]
 label = "Source code"
-url = "https://github.com/zfouts/openhop-advisor-plugin"
+url = "https://github.com/texasmesh/openhop-advisor-plugin"
 
 [[links]]
 label = "Releases"
-url = "https://github.com/zfouts/openhop-advisor-plugin/releases"
+url = "https://github.com/texasmesh/openhop-advisor-plugin/releases"
 
 [[links]]
 label = "Changelog"
-url = "https://github.com/zfouts/openhop-advisor-plugin/blob/main/CHANGELOG.md"
+url = "https://github.com/texasmesh/openhop-advisor-plugin/blob/main/CHANGELOG.md"
 
 [[links]]
 label = "Report an issue"
-url = "https://github.com/zfouts/openhop-advisor-plugin/issues"
+url = "https://github.com/texasmesh/openhop-advisor-plugin/issues"
 
 [[egress]]
 to = "openHop on this repeater (the page's requests to its API, with your openHop sign-in; stays on this machine)"
@@ -75,7 +75,7 @@ notes = "Page and panel titles (ui/fonts/Michroma-Regular.ttf). Copyright 2011 T
 name = "Advisor logo"
 kind = "artwork"
 license = "MIT"
-url = "https://github.com/zfouts/openhop-advisor-plugin/blob/main/docs/logo.png"
+url = "https://github.com/texasmesh/openhop-advisor-plugin/blob/main/docs/logo.png"
 notes = "ui/icon.png and docs/logo.png. Provided by the project owner; part of this project, under its license."
 
 [[acknowledgements]]
@@ -92,7 +92,7 @@ url = "https://github.com/Kpa-clawbot/CoreScope"
 
 [[acknowledgements]]
 text = "openhop-plugin-starter, the template this plugin was made from."
-url = "https://github.com/zfouts/openhop-plugin-starter"
+url = "https://github.com/texasmesh/openhop-plugin-starter"
 
 [[acknowledgements]]
 text = "Inspiration: the Repeater Tuning Advisor at meshcore.nexus/tuner. No code or data from it is used (it publishes no licence); its ideas were checked against the firmware source and several were corrected."
