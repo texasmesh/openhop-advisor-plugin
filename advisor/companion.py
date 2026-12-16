@@ -25,9 +25,18 @@ reply landing after the send would still be taken for the new one. Binary reques
 tag and are matched by it, so they need no window.
 
 Retries (0.0.4). The window exists so a late reply can't answer a *different* request. A
-retry of the *identical* request (the same status or telemetry request, or the same CLI text)
-may take the late reply to the earlier attempt: it answers the same question. So the window
-records what timed out, and an identical retry skips the wait. Logins always wait.
+retry of the *identical* request may take the late reply to the earlier attempt: it answers
+the same question. So the window records what timed out (the kind, or the CLI text), and a
+request skips the wait only when the caller flags it ``retry=True`` *and* it repeats exactly
+what timed out; any other request, including an unflagged identical one, waits as above.
+Logins never skip. A retry that skipped the window and got an answer may have been answered
+by the earlier attempt's late reply, so the repeater's reply to the retry itself may still be
+on its way: the retry is recorded as unanswered (see below) and the window is re-armed for
+what it asked, to whichever is later of ``reply_timeout_s`` after the answer and
+2 x ``reply_timeout_s`` after the retry was sent. A different next request then waits that out
+(and drops or drains the duplicate); a further identical retry could still skip. A request
+that ends in an exception after it may have been sent (cancelled, connection lost) arms a
+window too, with nothing recorded as skippable.
 
 Unanswered requests (Revision 2). openHop matches a login reply by sender only: while a blank
 login is pending, any late RESPONSE from the target (a status, telemetry or binary reply to an
@@ -204,8 +213,8 @@ class AdvisorCompanion:
         self._push_seq = 0
         # (kind, pk6) -> monotonic time until which replies of that kind are presumed stale.
         self._stale_until: dict[tuple[str, bytes], float] = {}
-        # (kind, pk6) -> what timed out (a CLI command's text, or the kind): an identical
-        # retry may take the late reply, so it skips the window.
+        # (kind, pk6) -> what timed out (a CLI command's text, or the kind): a retry flagged
+        # by the caller that repeats it exactly may take the late reply, so it skips the window.
         self._stale_what: dict[tuple[str, bytes], str] = {}
 
     # ----------------------------------------------------------------------------------
@@ -507,17 +516,18 @@ class AdvisorCompanion:
         self._check_open()
         return found[0] if found else None
 
-    async def _wait_stale(self, key: tuple[str, bytes], what: Optional[str] = None) -> None:
-        """Wait out the window after a timed-out request of the same kind (A11). An identical
-        retry (``what`` equals what timed out) skips it: the late reply answers it too."""
+    async def _wait_stale(self, key: tuple[str, bytes], what: Optional[str] = None,
+                          retry: bool = False) -> bool:
+        """Wait out the window after a timed-out request of the same kind (A11). Only a retry
+        (``retry``) of exactly what timed out (``what``) skips it, as the late reply answers it
+        too; then the window is left in place and True is returned, and the caller must
+        ``_skipped_answered`` if the retry gets an answer."""
         until = self._stale_until.get(key)
         if until is None:
-            return
-        if what is not None and self._stale_what.get(key) == what:
-            self._stale_until.pop(key, None)
-            self._stale_what.pop(key, None)
-            return
+            return False
         remaining = until - time.monotonic()
+        if retry and what is not None and self._stale_what.get(key) == what and remaining > 0:
+            return True
         if remaining > 0:
             logger.debug("waiting %.1fs for a late reply window to pass", remaining)
             with contextlib.suppress(asyncio.TimeoutError):
@@ -525,6 +535,18 @@ class AdvisorCompanion:
             self._check_open()
         self._stale_until.pop(key, None)
         self._stale_what.pop(key, None)
+        return False
+
+    def _skipped_answered(self, key: tuple[str, bytes], pk: bytes, what: str,
+                          sent_at: float) -> None:
+        """A retry that skipped the window got an answer, possibly the earlier attempt's late
+        reply: its own reply may still come. Record it unanswered and re-arm the window for
+        it (see "Retries (0.0.4)")."""
+        now = time.monotonic()
+        self._unanswered(pk)
+        self._stale_until[key] = max(now + self.reply_timeout_s,
+                                     sent_at + 2 * self.reply_timeout_s)
+        self._stale_what[key] = what
 
     def _unanswered(self, pk: bytes) -> None:
         now = time.monotonic()
@@ -532,16 +554,21 @@ class AdvisorCompanion:
         self.unanswered_at[pk.hex()] = now
 
     @contextlib.contextmanager
-    def _tracked(self, pk: bytes):
+    def _tracked(self, pk: bytes, key: Optional[tuple[str, bytes]] = None):
         """Around a mesh request and its wait: if it ends in an exception (cancelled, the
-        connection lost, ...) its reply may still come, so it counts as unanswered. Refusals
-        raised before anything was sent don't."""
+        connection lost, ...) its reply may still come, so it counts as unanswered and (with
+        ``key``) arms the window, with nothing skippable. Refusals raised before anything was
+        sent don't."""
         try:
             yield
         except (NotAllowed, BudgetExceeded):
             raise
         except BaseException:
             self._unanswered(pk)
+            if key is not None:
+                self._stale_until[key] = max(self._stale_until.get(key, 0.0),
+                                             time.monotonic() + self.reply_timeout_s)
+                self._stale_what.pop(key, None)
             raise
 
     def _timed_out(self, key: tuple[str, bytes], pk: bytes, what: Optional[str] = None) -> None:
@@ -618,7 +645,7 @@ class AdvisorCompanion:
         pk = _pubkey(pubkey_hex)
         pk6 = pk[:_PK6]
         key = ("login", pk6)
-        with self._tracked(pk):
+        with self._tracked(pk, key):
             await self._wait_stale(key)
             _, timeout_ms, seq0 = await self._mesh_send(bytes([CMD_SEND_LOGIN]) + pk)
             wait = min(timeout_ms / 1000.0 + self.LOGIN_GRACE_S, self.LOGIN_WAIT_CAP_S)
@@ -649,12 +676,13 @@ class AdvisorCompanion:
         }
 
     async def _pk6_request(self, kind: str, payload: bytes, pk: bytes,
-                           push_code: int) -> Optional[bytes]:
+                           push_code: int, retry: bool = False) -> Optional[bytes]:
         pk6 = pk[:_PK6]
         key = (kind, pk6)
-        with self._tracked(pk):
-            await self._wait_stale(key, kind)
+        with self._tracked(pk, key):
+            skipped = await self._wait_stale(key, kind, retry)
             _, _, seq0 = await self._mesh_send(payload)
+            sent_at = time.monotonic()
             push = await self._wait_push(
                 lambda p: p[0] == push_code and len(p) >= 8 and p[2:8] == pk6,
                 seq0, self.reply_timeout_s)
@@ -662,20 +690,24 @@ class AdvisorCompanion:
             self._timed_out(key, pk, kind)
             return None
         self._answered()
+        if skipped:
+            self._skipped_answered(key, pk, kind, sent_at)
         return push[8:]
 
-    async def status(self, pubkey_hex: str) -> Optional[bytes]:
-        """Raw RepeaterStats struct from the target, or None on no answer."""
+    async def status(self, pubkey_hex: str, *, retry: bool = False) -> Optional[bytes]:
+        """Raw RepeaterStats struct from the target, or None on no answer. ``retry``: this
+        repeats a status request that just got no answer (see "Retries (0.0.4)")."""
         pk = _pubkey(pubkey_hex)
         return await self._pk6_request("status", bytes([CMD_SEND_STATUS_REQ]) + pk, pk,
-                                       PUSH_STATUS_RESPONSE)
+                                       PUSH_STATUS_RESPONSE, retry)
 
-    async def telemetry(self, pubkey_hex: str) -> Optional[bytes]:
-        """LPP telemetry from the target (remote form), or None on no answer."""
+    async def telemetry(self, pubkey_hex: str, *, retry: bool = False) -> Optional[bytes]:
+        """LPP telemetry from the target (remote form), or None on no answer. ``retry`` as
+        for ``status``."""
         pk = _pubkey(pubkey_hex)
         return await self._pk6_request("telemetry",
                                        bytes([CMD_SEND_TELEMETRY_REQ, 0, 0, 0]) + pk, pk,
-                                       PUSH_TELEMETRY_RESPONSE)
+                                       PUSH_TELEMETRY_RESPONSE, retry)
 
     async def binary(self, pubkey_hex: str, request: bytes) -> Optional[bytes]:
         """A binary request (neighbours / owner info only); response matched by tag."""
@@ -707,12 +739,14 @@ class AdvisorCompanion:
             out.append(frame)
         return out
 
-    async def cli(self, pubkey_hex: str, command: str) -> Optional[str]:
+    async def cli(self, pubkey_hex: str, command: str, *,
+                  retry: bool = False) -> Optional[str]:
         """``cli_reply`` without the timestamp: the reply text, or None on no answer."""
-        reply = await self.cli_reply(pubkey_hex, command)
+        reply = await self.cli_reply(pubkey_hex, command, retry=retry)
         return None if reply is None else reply[0]
 
-    async def cli_reply(self, pubkey_hex: str, command: str) -> Optional[tuple[str, int]]:
+    async def cli_reply(self, pubkey_hex: str, command: str, *,
+                        retry: bool = False) -> Optional[tuple[str, int]]:
         """Send one allowlisted CLI command (A8); return ``(text, ts)`` of the reply (A11).
 
         ``ts`` is the u32 timestamp the target stamped on its reply.
@@ -721,6 +755,8 @@ class AdvisorCompanion:
         are discarded; after it, only a V3 contact message of type CLI_DATA from the
         target's key prefix is accepted. On timeout, returns None and marks the target
         stale so its late reply can't be read as the answer to the next command.
+        ``retry``: this repeats the same command that just got no answer (see "Retries
+        (0.0.4)").
         """
         pk = _pubkey(pubkey_hex)
         if not self._cli_allowed(command):
@@ -729,8 +765,8 @@ class AdvisorCompanion:
         key = ("cli", pk6)
         async with self._cli_lock:
             self._check_open()
-            with self._tracked(pk):
-                await self._wait_stale(key, command)
+            with self._tracked(pk, key):
+                skipped = await self._wait_stale(key, command, retry)
                 self._msg_waiting.clear()
                 dropped = len(await self._drain())
                 if dropped:
@@ -738,7 +774,8 @@ class AdvisorCompanion:
                 payload = (bytes([CMD_SEND_TXT_MSG, TXT_TYPE_CLI_DATA, 0])
                            + struct.pack("<I", int(time.time())) + pk6 + command.encode("ascii"))
                 await self._mesh_send(payload)
-                deadline = time.monotonic() + self.reply_timeout_s
+                sent_at = time.monotonic()
+                deadline = sent_at + self.reply_timeout_s
                 while True:
                     self._msg_waiting.clear()
                     for frame in await self._drain():
@@ -746,6 +783,8 @@ class AdvisorCompanion:
                         if (frame[0] == RESP_CONTACT_MSG_RECV_V3 and len(frame) >= 16
                                 and frame[4:10] == pk6 and frame[11] == TXT_TYPE_CLI_DATA):
                             self._answered()
+                            if skipped:
+                                self._skipped_answered(key, pk, command, sent_at)
                             text = frame[16:16 + CLI_REPLY_MAX]
                             (ts,) = struct.unpack_from("<I", frame, 12)
                             return text.decode("utf-8", errors="replace").rstrip("\x00"), ts

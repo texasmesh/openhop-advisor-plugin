@@ -14,6 +14,8 @@ MESH_RETRY_BASE_S * 2 ** (n - 1) (1 s, then 2 s), at most MESH_RETRIES times, an
 (a) the companion's stored route to the target is known, so the retry goes direct and never
 floods, and (b) the budget left after it still covers every first attempt planned for the
 rest of the review, so retries spend only spare budget and never end the session early.
+A retry of a status, telemetry or CLI request is sent with ``retry=True``, the only kind of
+request that may skip the companion's late-reply window (companion.py, "Retries (0.0.4)").
 
 Every exchange is also an event in the review's ``EventLog`` (Revision 3: the live view), with
 its title, why and takeaway from ``STEP_TEXT``; what has been learned so far goes on the
@@ -306,6 +308,7 @@ async def collect(comp: AdvisorCompanion, *, pubkey: str, name: str, window_s: i
                   on_not_admin: Optional[Callable[[], Awaitable[Any]]] = None,
                   events: Optional[EventLog] = None,
                   on_role: Optional[Callable[[str], None]] = None,
+                  on_contact: Optional[Callable[[], Awaitable[Any]]] = None,
                   ) -> tuple[Snapshot, dict]:
     """Run one review session. Returns (snapshot, facts).
 
@@ -318,6 +321,8 @@ async def collect(comp: AdvisorCompanion, *, pubkey: str, name: str, window_s: i
     ``events`` gets one event per exchange (phases login, identify, neighbours, settings and
     counters, which it also moves along) and the learned board's provisional items.
     ``on_role`` is told the role the login answered with, as soon as it answers.
+    ``on_contact`` is awaited once the target is a contact, before the login (nothing has been
+    sent to the mesh yet); an exception from it propagates like one from ``ensure_contact``.
 
     Raises CompanionError (incl. Hijacked / NotLoopback) only when the session can't start:
     the companion doesn't open or won't take the target as a contact.
@@ -359,6 +364,14 @@ async def collect(comp: AdvisorCompanion, *, pubkey: str, name: str, window_s: i
         inflight.append(seq)
         return seq
 
+    def finish(seq: int, state: str, **kw: Any) -> None:
+        """``log.finish`` that never breaks the review: an event no longer in the log is
+        only logged (the event log is a view, not the review)."""
+        try:
+            log.finish(seq, state, **kw)
+        except KeyError:
+            logger.warning("event %d no longer in the log; not finished", seq)
+
     def ev_end(seq: int, state: str, text: str, *, reply: Optional[str] = None,
                topic: Optional[str] = None, **fmt: Any) -> None:
         takeaway = None
@@ -366,13 +379,13 @@ async def collect(comp: AdvisorCompanion, *, pubkey: str, name: str, window_s: i
             takeaway = step_text(text, "takeaway", **fmt)
         elif state in ("no_answer", "retrying"):
             takeaway = step_text(text, "none")
-        log.finish(seq, state, reply=reply, topic=topic, takeaway=takeaway)
+        finish(seq, state, reply=reply, topic=topic, takeaway=takeaway)
         if seq in inflight:
             inflight.remove(seq)
 
     def ev_abort(state: str = "failed") -> None:
         for seq in inflight:
-            log.finish(seq, state)
+            finish(seq, state)
         inflight.clear()
 
     # ---- one mesh request, with its retries
@@ -407,18 +420,19 @@ async def collect(comp: AdvisorCompanion, *, pubkey: str, name: str, window_s: i
             return False
         return bool(route) and route["known"]
 
-    async def attempt(request: Callable[[], Awaitable[Any]], *, phase: str, step_id: str,
+    async def attempt(request: Callable[[bool], Awaitable[Any]], *, phase: str, step_id: str,
                       text: str, req: str, stage: str, within: int = 0,
                       track: Optional[_Phase] = None, **fmt: Any) -> tuple[Any, int]:
-        """Send ``request`` (a mesh request returning None on no answer), retrying it with
-        exponential backoff (see the module docstring). Returns (result, seq): on an answer
-        the last attempt's event is still open for the caller to finish; on no answer it is
-        finished "no_answer" here. ``track`` counts the request for its phase's abort."""
+        """Send ``request(retry)`` (a mesh request returning None on no answer; ``retry`` is
+        True on the attempts after the first), retrying it with exponential backoff (see the
+        module docstring). Returns (result, seq): on an answer the last attempt's event is
+        still open for the caller to finish; on no answer it is finished "no_answer" here.
+        ``track`` counts the request for its phase's abort."""
         n = 0
         while True:
             check_cancel()
             seq = ev_start(phase, step_id, text, req, retry=n, **fmt)
-            result = await request()
+            result = await request(n > 0)
             if result is not None:
                 if track is not None:
                     track.answered()
@@ -435,8 +449,8 @@ async def collect(comp: AdvisorCompanion, *, pubkey: str, name: str, window_s: i
                 await asyncio.wait_for(cancel.wait(), delay * RETRY_DELAY_SCALE)
             except asyncio.TimeoutError:
                 pass
-            if cancel.is_set():         # the retry is never sent
-                log.finish(seq, "no_answer", reply="no answer")
+            if cancel.is_set():         # the retry is never sent: "retrying" was untrue
+                finish(seq, "no_answer", reply="no answer")
                 raise _Stop()
 
     async def step(name_: str, fn) -> None:
@@ -458,6 +472,8 @@ async def collect(comp: AdvisorCompanion, *, pubkey: str, name: str, window_s: i
     snap["ours"] = info["radio"]
     report("contact")
     await comp.ensure_contact(pubkey, name)
+    if on_contact is not None:
+        await on_contact()
 
     # ---- the steps
     async def login() -> None:
@@ -493,7 +509,7 @@ async def collect(comp: AdvisorCompanion, *, pubkey: str, name: str, window_s: i
 
     async def owner() -> None:
         log.phase("identify", "running")
-        data, seq = await attempt(lambda: comp.binary(pubkey, bytes([REQ_OWNER_INFO])),
+        data, seq = await attempt(lambda _retry: comp.binary(pubkey, bytes([REQ_OWNER_INFO])),
                                   phase="identify", step_id="owner", text="owner",
                                   req="owner info request", stage="owner")
         if data is None:
@@ -515,8 +531,8 @@ async def collect(comp: AdvisorCompanion, *, pubkey: str, name: str, window_s: i
 
     async def telemetry() -> None:
         log.phase("identify", "running")
-        data, seq = await attempt(lambda: comp.telemetry(pubkey), phase="identify",
-                                  step_id="telemetry", text="telemetry",
+        data, seq = await attempt(lambda retry: comp.telemetry(pubkey, retry=retry),
+                                  phase="identify", step_id="telemetry", text="telemetry",
                                   req="telemetry request (base)", stage="telemetry")
         if data is None:
             miss("telemetry")
@@ -551,7 +567,7 @@ async def collect(comp: AdvisorCompanion, *, pubkey: str, name: str, window_s: i
                 more = min(more, -(-max(0, total - offset - NEIGHBOURS_PER_PAGE)
                                    // NEIGHBOURS_PER_PAGE))
             data, seq = await attempt(
-                lambda at=offset: comp.binary(pubkey, build_neighbours_request(
+                lambda _retry, at=offset: comp.binary(pubkey, build_neighbours_request(
                     at, os.urandom(4))),
                 phase="neighbours", step_id="neighbours.page%d" % (page + 1),
                 text="neighbours", req="neighbours request from row %d" % offset,
@@ -609,7 +625,8 @@ async def collect(comp: AdvisorCompanion, *, pubkey: str, name: str, window_s: i
                     ["repeater"], key="rate")
 
     async def sample(k: int, track: Optional[_Phase] = None) -> bool:
-        raw, seq = await attempt(lambda: comp.status(pubkey), phase="counters",
+        raw, seq = await attempt(lambda retry: comp.status(pubkey, retry=retry),
+                                 phase="counters",
                                  step_id="status.%d" % k, text="status", req="status request",
                                  stage="status" if k == 1 else "samples",
                                  within=0 if k == 1 else n_samples - k, track=track,
@@ -635,7 +652,8 @@ async def collect(comp: AdvisorCompanion, *, pubkey: str, name: str, window_s: i
             miss("status")
 
     async def read_ver() -> Optional[str]:
-        reply, seq = await attempt(lambda: comp.cli(pubkey, "ver"), phase="settings",
+        reply, seq = await attempt(lambda retry: comp.cli(pubkey, "ver", retry=retry),
+                                   phase="settings",
                                    step_id="cli.ver", text="ver", req="ver",
                                    stage="settings", within=gated_reads())
         if reply is not None:
@@ -697,7 +715,8 @@ async def collect(comp: AdvisorCompanion, *, pubkey: str, name: str, window_s: i
                     return
                 key = read["key"]
                 reply, seq = await attempt(
-                    lambda c=read["command"]: comp.cli(pubkey, c), phase="settings",
+                    lambda retry, c=read["command"]: comp.cli(pubkey, c, retry=retry),
+                    phase="settings",
                     step_id="cli." + key, text="cli." + key, req=read["command"],
                     stage="settings", within=len(reads) - i - 1, track=phase)
                 value = None

@@ -570,7 +570,9 @@ def test_cancel_during_the_backoff_wait_ends_promptly(monkeypatch):
 
 
 def test_a_retried_sample_keeps_the_next_one_on_schedule(monkeypatch):
-    monkeypatch.setattr(collect_mod, "SAMPLE_SPACING_SCALE", 2.0 / 300)    # 0.5 s apart
+    # 0.75 s apart: room for sample 2's retry and the late-reply window its answer re-arms
+    # (2 x the 0.2 s reply timeout after the retry was sent) before sample 3 is due.
+    monkeypatch.setattr(collect_mod, "SAMPLE_SPACING_SCALE", 3.0 / 300)
 
     async def t(fake, rep, comp):
         rep.drop.add((fc.STATUS, 2))        # sample 2's first attempt
@@ -579,8 +581,8 @@ def test_a_retried_sample_keeps_the_next_one_on_schedule(monkeypatch):
         assert len(times) == 6 and len(snap["status"]) == 5
         # sample 2's retry went late; sample 3 is still due 2 intervals after sample 1
         assert times[2] - times[1] >= 0.2
-        assert abs((times[3] - times[0]) - 1.0) < 0.1
-        assert abs((times[5] - times[0]) - 2.0) < 0.1
+        assert abs((times[3] - times[0]) - 1.5) < 0.1
+        assert abs((times[5] - times[0]) - 3.0) < 0.1
     run(t, route_after_login=0)
 
 
@@ -621,3 +623,84 @@ def test_every_first_attempt_lost_stays_within_the_collect_budget():
     snap, facts, used, _ = lossy_admin_review(1000)
     assert facts["stopped"] is None and snap["missing"] == [] and used == 1 + 2 * 28
     assert len(snap["status"]) == 5 and snap["settings_missing"] == []
+
+
+def record_retry_flags(comp):
+    """Wrap the companion's status / telemetry / cli to record (what, retry) per call."""
+    calls = []
+    for name in ("status", "telemetry", "cli"):
+        real = getattr(comp, name)
+
+        def wrapped(*a, _real=real, _name=name, retry=False):
+            calls.append((_name if _name != "cli" else a[1], retry))
+            return _real(*a, retry=retry)
+        setattr(comp, name, wrapped)
+    return calls
+
+
+def test_retries_are_flagged_and_first_attempts_are_not():
+    """Only a flagged retry may skip the companion's late-reply window (0.0.4 review fix)."""
+    async def t(fake, rep, comp):
+        rep.drop.update({(fc.TELEMETRY, 1), (fc.STATUS, 2)})
+        rep.silent.add("cli:ver")           # ver: first attempt and both retries lost
+        calls = record_retry_flags(comp)
+        await go(comp, role="admin")
+        assert [c for c in calls if c[0] == "telemetry"] == [("telemetry", False),
+                                                            ("telemetry", True)]
+        assert [c for c in calls if c[0] == "status"] == [
+            ("status", False), ("status", False), ("status", True), ("status", False),
+            ("status", False), ("status", False)]
+        assert [c for c in calls if c[0] == "ver"] == [("ver", False), ("ver", True),
+                                                      ("ver", True)]
+    run(t, admin=True, route_after_login=0)
+
+
+def test_on_contact_runs_after_ensure_contact_and_before_the_login():
+    async def t(fake, rep, comp):
+        seen = []
+        real = comp.ensure_contact
+
+        async def ensure_contact(*a, **kw):
+            await real(*a, **kw)
+            seen.append("contact")
+        comp.ensure_contact = ensure_contact
+
+        async def on_contact():
+            seen.append(("on_contact", len(fake.mesh_frames())))
+        await collect(comp, pubkey=T, name="Hilltop", window_s=60, page_role="guest",
+                      progress=lambda s, p: None, cancel=asyncio.Event(),
+                      on_contact=on_contact)
+        assert seen == ["contact", ("on_contact", 0)]      # nothing sent to the mesh yet
+        assert mesh_codes(fake)[0] == fc.LOGIN
+    run(t)
+
+
+class _ForgetfulLog(EventLog):
+    """An event log that has dropped every finished "retrying" event (as if evicted)."""
+
+    def finish(self, seq, state, **kw):
+        super().finish(seq, state, **kw)
+        if state == "retrying":
+            self._events = [e for e in self._events if e["seq"] != seq]
+
+
+def test_cancel_during_the_backoff_after_the_event_left_the_log(monkeypatch):
+    monkeypatch.setattr(collect_mod, "RETRY_DELAY_SCALE", 100.0)   # a 100 s wait
+
+    async def t(fake, rep, comp):
+        rep.drop_owner = 1
+        log, cancel = _ForgetfulLog(), asyncio.Event()
+        task = asyncio.ensure_future(collect(
+            comp, pubkey=T, name="Hilltop", window_s=60, page_role="guest",
+            progress=lambda s, p: None, cancel=cancel, events=log))
+        for _ in range(200):
+            if len(fake.mesh_frames()) >= 2 and not any(
+                    e["state"] == "sent" for e in log.to_json()["events"]):
+                break
+            await asyncio.sleep(0.01)
+        cancel.set()
+        snap, facts = await asyncio.wait_for(task, 2)      # no KeyError escapes
+        assert facts["stopped"] == "cancelled"
+        assert "owner" in snap["missing"]
+        assert len([p for p in fake.mesh_frames() if is_owner(p)]) == 1
+    run(t, route_after_login=0)
