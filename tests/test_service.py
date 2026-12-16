@@ -2331,3 +2331,35 @@ def test_corescope_neutral_events_in_a_review(openhop, fixture_scope):
         assert any(x.startswith("CoreScope: heard by ") for x in links)
         assert all(e["state"] != "failed" for e in cs_events(rt))
     with_fake(t, openhop, context=CS_ON)
+
+
+def test_running_out_of_corescope_time_keeps_what_was_answered(openhop, fixture_scope, monkeypatch):
+    """Live test 2026-12-16: /reach timed out, its retry ran out the 20 s budget after six
+    answers, and the whole source read "unreachable". What was answered stays used."""
+    monkeypatch.setattr(contracts, "CORESCOPE_REVIEW_BUDGET_S", 1.0)
+    orig = FixtureScope.fetch
+
+    async def slow_reach(self, kind, key, *, bucket):
+        if kind == "reach":
+            await asyncio.sleep(5)
+        return await orig(self, kind, key, bucket=bucket)
+    monkeypatch.setattr(FixtureScope, "fetch", slow_reach)
+
+    async def t(service, fake, rep):
+        await review(service)
+        await wait_review(service)
+        rt = runtime(openhop)["review"]
+        assert rt["sources"]["corescope"]["state"] == "used"
+        assert "ran out of time" in rt["sources"]["corescope"]["detail"]
+        assert rt["phases"]["history"]["state"] == "done"
+    with_fake(t, openhop, context=CS_ON)
+
+
+def test_reach_timeouts_are_not_retried(openhop, fixture_scope):
+    fixture_scope.failing = {"reach": "timeout"}
+
+    async def t(service, fake, rep):
+        await review(service)
+        await wait_review(service)
+        assert fixture_scope.calls.count("reach") == 1
+    with_fake(t, openhop, context=CS_ON)

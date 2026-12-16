@@ -1326,7 +1326,7 @@ class Service:
             # review wait for CoreScope, for what is left of its wall budget (C5); a cancel
             # stops it at once.
             if cs_task is not None:
-                await self._finish_corescope(cs_task, cs_deadline, log, sources, cancel)
+                await self._finish_corescope(cs_task, cs_deadline, log, sources, cancel, cs_raw)
                 cs_task = None
             if facts is not None and facts.get("stopped") == "cancelled":
                 outcome = "cancelled"
@@ -1444,10 +1444,10 @@ class Service:
                 self._corescope_fetch(client, pubkey, log, sources, raw, deadline),
                 max(0.0, deadline - time.monotonic()))
         except asyncio.TimeoutError:
-            self._corescope_gave_up(log, sources, client.instance)
+            self._corescope_gave_up(log, sources, client.instance, raw=raw)
         except Exception as exc:        # C5: never fails the review
             logger.warning("CoreScope lookups failed (%s)", type(exc).__name__)
-            self._corescope_gave_up(log, sources, client.instance, "connect")
+            self._corescope_gave_up(log, sources, client.instance, "connect", raw=raw)
 
     async def _corescope_fetch(self, client: CoreScope, pubkey: str, log: _LiveLog,
                                sources: dict[str, dict], raw: dict[str, Optional[dict]],
@@ -1490,7 +1490,7 @@ class Service:
                         break
                     all_answered = False
                     delay = contracts.CORESCOPE_RETRY_BASE_S * 2 ** attempt
-                    if self._corescope_may_retry(client, category, attempt, delay, deadline):
+                    if self._corescope_may_retry(client, category, attempt, delay, deadline, kind):
                         log.finish(seq, "retrying", reply="no answer (%s), retrying in %s s"
                                    % (category, ("%g" % delay)))
                         await asyncio.sleep(delay)
@@ -1548,27 +1548,45 @@ class Service:
 
     @staticmethod
     def _corescope_may_retry(client: CoreScope, category: str, attempt: int, delay: float,
-                             deadline: float) -> bool:
+                             deadline: float, kind: str = "") -> bool:
         """Retry a failed lookup only for a retryable category, at most CORESCOPE_RETRIES
         times, when the wall budget leaves room for the wait and a whole call, and the call
         budgets leave room for one more (every attempt is charged)."""
+        if kind in contracts.CORESCOPE_NO_TIMEOUT_RETRY and category == "timeout":
+            return False        # slow, context-only endpoint: a retry would eat the budget
         return (category in contracts.CORESCOPE_RETRYABLE
                 and attempt < contracts.CORESCOPE_RETRIES
                 and deadline - time.monotonic() >= delay + contracts.CORESCOPE_TIMEOUT_S
                 and client.budget_left("review") > 0)
 
     def _corescope_gave_up(self, log: _LiveLog, sources: dict[str, dict], instance: str,
-                           category: str = "timeout") -> None:
+                           category: str = "timeout",
+                           raw: Optional[dict[str, Optional[dict]]] = None) -> None:
+        """Out of time, cancelled or broken: only the lookups still in flight failed. What
+        CoreScope already answered stays used (live test 2026-12-16: a slow /reach and its
+        retry ran out the budget after six answers, and the whole source read "unreachable")."""
         cancelled = category == CORESCOPE_CANCELLED
         for seq in log.in_flight("corescope"):
             log.finish(seq, "failed", reply=category)
-        sources["corescope"] = _source("unreachable", category, None, instance)
+        answered = {k for k, v in (raw or {}).items() if v is not None}
+        if answered and not cancelled:
+            sources["corescope"] = _source(
+                "used", _fmt_n(len(answered), "answer", "answers") + "; ran out of time",
+                time.time(), instance)
+        else:
+            sources["corescope"] = _source("unreachable", category, None, instance)
         if log.phase_state("history") in ("todo", "running"):
-            log.phase("history", "skipped", reason="the review was cancelled" if cancelled
-                      else "CoreScope didn't answer in time")
+            history = len(answered & _HISTORY_KINDS)
+            if history and not cancelled:
+                log.phase("history", "done", result="%d of %d answered" % (
+                    history, len(_HISTORY_KINDS)))
+            else:
+                log.phase("history", "skipped", reason="the review was cancelled" if cancelled
+                          else "CoreScope didn't answer in time")
 
     async def _finish_corescope(self, task: asyncio.Task, deadline: float, log: _LiveLog,
-                                sources: dict[str, dict], cancel: asyncio.Event) -> None:
+                                sources: dict[str, dict], cancel: asyncio.Event,
+                                raw: Optional[dict[str, Optional[dict]]] = None) -> None:
         """After cleanup: give the CoreScope task what is left of its wall budget (C5), or
         until the review is cancelled, then cancel it and call the source unreachable."""
         remaining = max(0.0, deadline - time.monotonic())
@@ -1585,7 +1603,7 @@ class Service:
         await asyncio.wait({task}, timeout=1.0)
         instance = (sources.get("corescope") or {}).get("instance") or ""
         self._corescope_gave_up(log, sources, instance,
-                                CORESCOPE_CANCELLED if cancel.is_set() else "timeout")
+                                CORESCOPE_CANCELLED if cancel.is_set() else "timeout", raw=raw)
 
     @staticmethod
     def _context_for(sources: dict[str, dict], meshlens_ctx: Optional[dict],

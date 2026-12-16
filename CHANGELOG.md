@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.0.0
+
+Fixed, from the 0.0.4-beta live test:
+
+- When CoreScope's time budget ran out, everything CoreScope had already answered was thrown away and the source shown as "unreachable" (a slow links lookup and its retry used up the 20 seconds after six answers). Answers are now kept; only the unfinished lookups are marked failed, and the source reads "used, N answers; ran out of time".
+- Timeouts on the links and node lookups, which only add context and can be slow on large CoreScope instances, are no longer retried.
+
 ## 0.0.4-beta
 
 New:
