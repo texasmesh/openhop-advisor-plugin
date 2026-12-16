@@ -237,6 +237,9 @@ class Repeater:
     lands while a login to this repeater is pending is turned into a non-admin
     LOGIN_SUCCESS and the login's real answer is lost, exactly as openHop's login handler
     misparses it. ``login_delay_s`` is how long a login's real answer takes.
+    ``hold_status``: the same misread without timing: status replies are held back (never
+    answered in time) and the next login to this repeater gets one of them as its answer
+    before its real one, every time.
     ``silent`` holds command codes (or "cli:<text>") left unanswered; ``close_after`` drops
     the connection on that mesh request (1-based, like a hijack).
     """
@@ -244,7 +247,7 @@ class Repeater:
     def __init__(self, fake, *, key=TARGET, admin=False, guest_ok=True, setperm_works=True,
                  firmware="v1.19.0-abc", neighbours=5, settings=None, close_after=None,
                  spurious_login_fail=False, late_status_s=None, login_delay_s=0.01,
-                 reply_ts=0):
+                 reply_ts=0, hold_status=False):
         self.fake = fake
         self.key = key
         self.admin = admin
@@ -265,6 +268,9 @@ class Repeater:
         self.cli_seen = []
         self.login_pending = None           # the real answer of the login in flight, if any
         self.misparsed = 0                  # late status replies read as a login answer
+        self.drop_owner = 0                 # leave this many owner info requests unanswered
+        self.hold_status = hold_status
+        self.held = []                      # status replies held for the next login
         for code in MESH:
             fake.script[code] = self._answer
 
@@ -307,6 +313,16 @@ class Repeater:
                 return out                  # refused: the firmware sends nothing at all
             token = object()
             self.login_pending = token
+            if self.held:
+                self.held.pop(0)
+
+                def misread():
+                    if self.login_pending is not token:
+                        return []
+                    self.login_pending = None
+                    self.misparsed += 1
+                    return [login_ok(pk=self.key, admin_code=0, acl=0)]
+                out.append(Call(0.0, misread))
 
             def real():
                 if self.login_pending is not token:
@@ -323,6 +339,9 @@ class Repeater:
                 tx_air_s=100 + n, uptime_s=86_400 + 60 * n, rx_air_s=500 + 5 * n,
                 recv_flood=800 + 80 * n, flood_dups=200 + 20 * n, recv_errors=10 + n),
                 pk=self.key)
+            if self.hold_status:
+                self.held.append(push)
+                return out
             if self.late_status_s is not None:
                 def late(push=push):
                     if self.login_pending is not None:
@@ -338,6 +357,9 @@ class Repeater:
                                   pk=self.key)
         elif code == BINARY:
             req = p[33:]
+            if req[0] == 7 and self.drop_owner > 0:
+                self.drop_owner -= 1
+                return out
             if req[0] == 7:
                 data = ("%s\nHilltop\nops@example" % self.firmware).encode()
             else:

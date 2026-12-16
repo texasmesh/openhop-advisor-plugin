@@ -33,7 +33,7 @@ from typing import Any, Callable, Optional
 from . import __version__
 from . import constants as C
 from . import contracts
-from .collect import collect
+from .collect import collect, step_text
 from .companion import (
     LOOPBACK_HOSTS,
     AdvisorCompanion,
@@ -42,8 +42,11 @@ from .companion import (
     Hijacked,
 )
 from .contracts import NAME_MAX, PUBKEY_RE, REVIEW_ID_RE, ROLES, WINDOWS_S
+from .corescope import CoreScope, CoreScopeError, canonical_instance, path_for, to_context
+from .events import EventLog
 from .ledger import KeyConflict, Ledger, LedgerError, LedgerFull
 from .manager import ManagerError, PluginManager, manager_socket
+from .meshlens import read_meshlens
 from .rules import run_rules, start_here, summary
 from .store import Store
 from .wire import clean_text
@@ -64,6 +67,7 @@ _ACTION_ARGS: dict[str, frozenset] = {
     "forget_all": frozenset(),
     "revoke_retry": frozenset(),
     "ledger_dismiss": frozenset({"pubkey"}),
+    "corescope_test": frozenset(),
 }
 
 HIJACKED = "another client took the companion"
@@ -96,7 +100,121 @@ class Refused(Exception):
 
 def _idle_review() -> dict[str, Any]:
     return {"state": "idle", "review_id": None, "pubkey": None, "name": None, "step": None,
-            "progress": 0.0, "started_at": None, "eta_s": None, "error": None, "report": None}
+            "progress": 0.0, "started_at": None, "eta_s": None, "error": None, "report": None,
+            "role": None, "window_s": None, "mesh_requests": 0, "sources": None,
+            "events": [], "phases": None, "learned": {}}
+
+
+# Context sources (Revision 3). A CoreScope kind's events go in this phase.
+_HISTORY_KINDS = frozenset({"analytics", "observer_metrics", "battery", "clock_skew"})
+CORESCOPE_INVALID = "the CoreScope address isn't a valid https server address"
+_NO_KEY = "0" * 64          # Mesh Lens status check: any valid key (only the status is used)
+
+
+def _source(state: str, detail: Optional[str] = None, updated_at: Optional[float] = None,
+            instance: Optional[str] = None) -> dict[str, Any]:
+    return {"state": state, "detail": detail, "updated_at": updated_at, "instance": instance}
+
+
+class _LiveLog(EventLog):
+    """The review's EventLog; every change asks the service to publish runtime.json."""
+
+    def __init__(self, changed: Callable[[], None]):
+        super().__init__()
+        self._changed = changed
+
+    def start(self, *a, **kw) -> int:
+        seq = super().start(*a, **kw)
+        self._changed()
+        return seq
+
+    def note(self, *a, **kw) -> int:
+        seq = super().note(*a, **kw)
+        self._changed()
+        return seq
+
+    def finish(self, *a, **kw) -> None:
+        super().finish(*a, **kw)
+        self._changed()
+
+    def phase(self, *a, **kw) -> None:
+        super().phase(*a, **kw)
+        self._changed()
+
+    def learn(self, *a, **kw) -> None:
+        super().learn(*a, **kw)
+        self._changed()
+
+    def in_flight(self, source: str) -> list[int]:
+        return [e["seq"] for e in self._events if e["source"] == source and e["state"] == "sent"]
+
+    def phase_state(self, phase: str) -> str:
+        return self._phases[phase]["state"]
+
+
+def _fmt_n(n: int, one: str, many: str) -> str:
+    return "%d %s" % (n, one if n == 1 else many)
+
+
+def _corescope_summary(kind: str, ctx: dict) -> tuple[str, str, Optional[tuple[str, str, str]]]:
+    """(reply, takeaway, learned (topic, key, text) or None) for one CoreScope answer; every
+    number comes from the validated context, never text from the server."""
+    if kind == "health":
+        obs = ctx.get("observers")
+        if obs is None:
+            return "no observer data", "No observer data", None
+        t = _fmt_n(len(obs), "observer hears", "observers hear") + " it directly"
+        return _fmt_n(len(obs), "direct observer", "direct observers"), t[:1].upper() + t[1:], \
+            ("links", "cs.observers", "CoreScope: " + t)
+    if kind == "reach":
+        links = ctx.get("links")
+        if links is None:
+            return "no link data", "No link data", None
+        t = "%s in 7 days, %d both ways" % (_fmt_n(links["total"], "link", "links"),
+                                           links["bidirectional"])
+        return t, t[:1].upper() + t[1:], ("links", "cs.links", "CoreScope: " + t)
+    if kind == "neighbors":
+        nb = ctx.get("neighbours")
+        if nb is None:
+            return "no neighbour data", "No neighbour data", None
+        t = _fmt_n(len(nb), "neighbour", "neighbours") + " seen in packet paths"
+        return t, t[:1].upper() + t[1:], ("links", "cs.neighbours", "CoreScope: " + t)
+    if kind == "analytics":
+        tr = ctx.get("heard_trend")
+        if tr is None:
+            return "no heard-by data", "No heard-by data", None
+        t = "heard at %+.1f dB lately, %+.1f dB before" % (tr["recent_median_snr_db"],
+                                                        tr["earlier_median_snr_db"])
+        return t, t[:1].upper() + t[1:], ("links", "cs.trend", "CoreScope: " + t)
+    if kind == "observer_metrics":
+        pts = ctx.get("noise_history")
+        if not pts:
+            return "no noise history", "No noise history (it may not report as an observer)", None
+        med = sorted(p["dbm"] for p in pts)[len(pts) // 2]
+        t = "noise about %d dBm over %s" % (round(med), _fmt_n(len(pts), "hour", "hours"))
+        return t, t[:1].upper() + t[1:], ("radio", "cs.noise", "CoreScope: " + t)
+    if kind == "battery":
+        pts = ctx.get("battery")
+        if not pts:
+            return "no battery history", "No battery history", None
+        t = "battery %.2f V at the last of %s" % (pts[-1]["mv"] / 1000,
+                                                  _fmt_n(len(pts), "reading", "readings"))
+        return t, t[:1].upper() + t[1:], ("power_clock", "cs.battery", "CoreScope: " + t)
+    if kind == "clock_skew":
+        clk = ctx.get("clock")
+        drift = clk.get("drift_s_per_day") if clk else None
+        if drift is None:
+            return "no clock data", "No clock data", None
+        t = "clock drifts %+.0f s a day" % drift
+        return t, t[:1].upper() + t[1:], ("power_clock", "cs.clock", "CoreScope: " + t)
+    if kind == "node":
+        relay = ctx.get("relay")
+        count = relay.get("count_24h") if relay else None
+        if count is None:
+            return "node record", "No relay count", None
+        t = "relayed %s in 24 h" % _fmt_n(count, "packet", "packets")
+        return t, t[:1].upper() + t[1:], ("traffic", "cs.relay", "CoreScope: " + t)
+    return "answered", "Answered", None
 
 
 def _counts(report: dict) -> dict[str, int]:
@@ -126,6 +244,27 @@ def _companion_message(exc: BaseException) -> str:
     if isinstance(exc, CompanionError):
         return (str(exc) or "companion error")[:C.REVIEW_ERROR_MAX]
     return "unexpected error"
+
+
+def _stored_snapshot(snapshot: dict) -> dict:
+    """The snapshot as saved with the review: Mesh Lens nodes cut down to the ones a rule can
+    use (this repeater's neighbours and the repeaters sharing its path ID), not the up to
+    2000 repeaters Mesh Lens knows. Keeps saved reviews small (<= 20 per repeater, 500 rows)."""
+    ctx = snapshot.get("context")
+    ml = ctx.get("meshlens") if isinstance(ctx, dict) else None
+    if not isinstance(ml, dict) or not isinstance(ml.get("nodes"), dict):
+        return snapshot
+    wanted: set[str] = set()
+    nb = snapshot.get("neighbours")
+    for row in (nb.get("rows") if isinstance(nb, dict) else None) or []:
+        if isinstance(row, dict) and isinstance(row.get("prefix"), str):
+            wanted.add(row["prefix"][:12])
+    for group in (ml.get("collisions") or {}).values():
+        for member in group or []:
+            if isinstance(member, dict) and isinstance(member.get("pubkey"), str):
+                wanted.add(member["pubkey"][:12])
+    nodes = {k: v for k, v in ml["nodes"].items() if k in wanted}
+    return {**snapshot, "context": {**ctx, "meshlens": {**ml, "nodes": nodes}}}
 
 
 class Service:
@@ -158,6 +297,15 @@ class Service:
         self._last_progress_write = 0.0
         self._window_s = 300
         self.review: dict[str, Any] = _idle_review()
+        self._log: Optional[_LiveLog] = None             # the current review's events
+        self._review_comps: list[AdvisorCompanion] = []  # its sessions (mesh_requests)
+        self._publish_handle: Optional[asyncio.TimerHandle] = None
+        # Context sources (Revision 3). One CoreScope client per configured instance, so its
+        # hourly budgets hold across reviews; replaced (cache and all) when the instance
+        # changes or CoreScope is turned off.
+        self.context_cfg: dict[str, Any] = self._parse_context(None, [])
+        self._corescope: Optional[CoreScope] = None
+        self._meshlens_status: Optional[dict] = None
         self._prepared: dict[str, tuple[float, str]] = {}   # pubkey -> (when, name)
         # Unanswered mesh requests per target (monotonic), from every closed session. A
         # previous run may have left requests in flight, so start counts as one for all.
@@ -192,7 +340,7 @@ class Service:
         self.reload_config()
         loops = [asyncio.create_task(coro) for coro in
                  (self._config_loop(), self._heartbeat_loop(), self._manager_loop(),
-                  self._ledger_loop())]
+                  self._ledger_loop(), self._context_loop())]
         await self._stop.wait()
         for task in loops:
             task.cancel()
@@ -252,6 +400,60 @@ class Service:
             await self._check_manager()
             await self._sleep(C.MANAGER_EVERY_S)
 
+    async def _context_loop(self) -> None:
+        """Mesh Lens's status for the Settings card, every CONTEXT_STATUS_EVERY_S."""
+        while not self._stop.is_set():
+            await self.refresh_context_status()
+            await self._sleep(C.CONTEXT_STATUS_EVERY_S)
+
+    def _plugins_dir(self) -> Path:
+        """openHop's plugins directory: the parent of Advisor's own (<plugins>/<id>/data).
+        Derived from where the service runs, never from config (C10)."""
+        return self.data_dir.parent.parent
+
+    async def refresh_context_status(self) -> None:
+        if not self.context_cfg["meshlens"]:
+            self._meshlens_status = _source("off")
+        else:
+            try:
+                st, _ = await asyncio.to_thread(read_meshlens, self._plugins_dir(), _NO_KEY,
+                                                now=time.time())
+            except Exception as exc:
+                logger.warning("Mesh Lens check failed (%s)", type(exc).__name__)
+                st = _source("invalid", "file could not be read")
+            self._meshlens_status = dict(st)
+        self.write_runtime()
+
+    def context_status(self) -> dict[str, Any]:
+        cs = self.context_cfg["corescope"]
+        state = "off" if not cs["enabled"] else "configured" if cs["instance"] else "invalid"
+        return {"meshlens": dict(self._meshlens_status) if self._meshlens_status else None,
+                "corescope": {"state": state,
+                              "instance": cs["instance"] if cs["enabled"] else None}}
+
+    def _apply_context(self, context: dict[str, Any]) -> None:
+        old = self.context_cfg
+        self.context_cfg = context
+        cs = context["corescope"]
+        instance = cs["instance"] if cs["enabled"] else None
+        if self._corescope is not None and self._corescope.instance != instance:
+            self._corescope.clear_cache()           # C6: instance changed, or turned off
+            self._corescope = None
+        if old["meshlens"] != context["meshlens"]:
+            self._meshlens_status = None
+            try:
+                asyncio.get_running_loop()
+            except RuntimeError:                    # no loop: the context loop reads it
+                return
+            self._spawn(self.refresh_context_status())
+
+    def _corescope_for(self, instance: str) -> CoreScope:
+        if self._corescope is None or self._corescope.instance != instance:
+            if self._corescope is not None:
+                self._corescope.clear_cache()
+            self._corescope = CoreScope(instance)
+        return self._corescope
+
     async def _check_manager(self) -> None:
         info: dict[str, Any] = {"reachable": False, "error": None, "state": None}
         try:
@@ -283,6 +485,7 @@ class Service:
         self._raw_config = raw
         config, problems = self._parse_config(raw)
         self.companion_cfg = config["companion"]
+        self._apply_context(config["context"])
         cmd = config.get("_cmd")
         if cmd is not None:
             if self._cmd_id(cmd) is None:
@@ -333,7 +536,42 @@ class Service:
             port = 0
         companion = {"name": clean_text(name, NAME_MAX), "host": host, "port": port,
                      "loopback": loopback}
-        return {**config, "companion": companion}, problems
+        context = Service._parse_context(config.get("context"), problems)
+        return {**config, "companion": companion, "context": context}, problems
+
+    @staticmethod
+    def _parse_context(raw: Any, problems: list[str]) -> dict[str, Any]:
+        """``context`` (Revision 3): {"meshlens": bool, "corescope": {"enabled", "url"}}, with
+        the URL's canonical instance (C1) or None when it isn't valid."""
+        defaults = contracts.CONTEXT_DEFAULTS
+        ctx = raw if isinstance(raw, dict) else {}
+        if raw is not None and not isinstance(raw, dict):
+            problems.append("context must be an object")
+        meshlens = ctx.get("meshlens", defaults["meshlens"])
+        if not isinstance(meshlens, bool):
+            problems.append("context.meshlens must be true or false")
+            meshlens = defaults["meshlens"]
+        cs = ctx.get("corescope", {})
+        if not isinstance(cs, dict):
+            problems.append("context.corescope must be an object")
+            cs = {}
+        enabled = cs.get("enabled", False)
+        if not isinstance(enabled, bool):
+            problems.append("context.corescope.enabled must be true or false")
+            enabled = False
+        url = cs.get("url", "")
+        if not isinstance(url, str) or len(url) > 300:
+            problems.append("context.corescope.url must be text")
+            url = ""
+        instance = None
+        try:
+            instance = canonical_instance(url)
+        except CoreScopeError:
+            if enabled:
+                problems.append("context.corescope.url: " + CORESCOPE_INVALID
+                                + ", so CoreScope isn't used")
+        return {"meshlens": meshlens,
+                "corescope": {"enabled": enabled, "url": url, "instance": instance}}
 
     def _companion_target(self) -> tuple[str, int]:
         """(host, port) of the companion, or Refused when it isn't usable (A4)."""
@@ -543,6 +781,26 @@ class Service:
     def _act_ledger_dismiss(self, args: dict):
         return self._ledger_dismiss(_pubkey_arg(args["pubkey"]))
 
+    def _act_corescope_test(self, args: dict):
+        return self._corescope_test()
+
+    async def _corescope_test(self) -> dict[str, Any]:
+        """The Settings card's Test: ``/api/stats`` on the saved instance, Test bucket (C6).
+        The result is ``ok`` with the node count, or ``ok: false`` with an error category."""
+        cfg = self.context_cfg["corescope"]
+        if not cfg["enabled"]:
+            raise Refused("CoreScope is off. Turn it on and save, then test.")
+        try:
+            instance = canonical_instance(cfg["url"])       # C8: validated on every use
+        except CoreScopeError as exc:
+            return {"ok": False, "error": exc.category}
+        client = self._corescope_for(instance)
+        try:
+            out = await client.test()
+        except CoreScopeError as exc:
+            return {"ok": False, "error": exc.category}
+        return {"ok": True, "instance": client.instance, "nodes": out.get("nodes")}
+
     async def _ledger_dismiss(self, pubkey: str) -> dict[str, Any]:
         """The operator confirms they removed Advisor's access by hand (setperm <key> 0).
         Local only. Not while the page may be logging in to it right now."""
@@ -625,11 +883,18 @@ class Service:
         self._last_start[pubkey] = now
         self._save_state()
         self._cancel = asyncio.Event()
+        self._log = _LiveLog(self._publish)
+        self._review_comps = []
         self.review = {**_idle_review(), "state": "preparing", "review_id": rid,
                        "pubkey": pubkey, "name": name, "step": "queued", "started_at": now,
-                       "eta_s": self._eta("queued", 0.0, window_s)}
+                       "eta_s": self._eta("queued", 0.0, window_s), "role": role,
+                       "window_s": window_s,
+                       "sources": {"meshlens": _source("off"), "corescope": _source("off")}}
+        # C8: the context settings are taken now; a change during the review applies to the
+        # next one.
+        context = json.loads(json.dumps(self.context_cfg))
         self._review_task = self._spawn(self._review_run(
-            rid, pubkey, name, window_s, role, fw_level, host, port, now))
+            rid, pubkey, name, window_s, role, fw_level, host, port, now, context, self._log))
         logger.info("review %s started (window %d s, role %s)", rid, window_s, role)
         self.write_runtime()
         return {"started": True, "review_id": rid}
@@ -653,6 +918,13 @@ class Service:
             raise Refused("No saved report with that id.")
         if len(json.dumps(report).encode("utf-8")) > C.REPORT_MAX_BYTES:
             raise Refused("That report is too large to show.")
+        # Revision 3: how the review ran ({events, phases, learned, sources}), for History's
+        # replay. Left out (the report alone) if together they would be too large.
+        events = await asyncio.to_thread(store.events, rid)
+        if isinstance(events, dict):
+            full = {**report, "events": events, "sources": events.get("sources")}
+            if len(json.dumps(full).encode("utf-8")) <= C.REPORT_MAX_BYTES - 1024:
+                report = full
         return {"report": report}
 
     async def _forget(self, pubkey: Optional[str]) -> dict[str, Any]:
@@ -666,6 +938,9 @@ class Service:
             n = await asyncio.to_thread(store.forget, pubkey)
         if not self._review_active() and (pubkey is None or self.review["pubkey"] == pubkey):
             self.review = _idle_review()       # A14: runtime.json holds only the current one
+            self._log = None
+        if self._corescope is not None:
+            self._corescope.clear_cache()       # C6, C11: forget purges the CoreScope cache
         self._purge_results(pubkey)
         await self._refresh_pins()
         return {"forgotten": n}
@@ -736,24 +1011,56 @@ class Service:
             self._comp_state, self._comp_error = "connecting", None
         elif step == "contact":
             self._comp_state = "connected"
-        changed = step != self.review.get("step")
         self.review.update(step=step, progress=round(min(1.0, max(0.0, fraction)), 3),
                            eta_s=round(self._eta(step, fraction, self._window_s), 1))
+        self._publish()
+
+    def _publish(self) -> None:
+        """runtime.json during a review: at most once per REVIEW_WRITE_MIN_S (C11), and a
+        change inside that second is written when it ends, so the page never misses one."""
         now = time.monotonic()
-        if changed or now - self._last_progress_write >= 1.0:
+        wait = C.REVIEW_WRITE_MIN_S - (now - self._last_progress_write)
+        if wait <= 0:
+            if self._publish_handle is not None:
+                self._publish_handle.cancel()
+                self._publish_handle = None
             self._last_progress_write = now
             self.write_runtime()
+        elif self._publish_handle is None:
+            try:
+                loop = asyncio.get_running_loop()
+            except RuntimeError:
+                return
+            self._publish_handle = loop.call_later(wait, self._publish_later)
+
+    def _publish_later(self) -> None:
+        self._publish_handle = None
+        self._last_progress_write = time.monotonic()
+        self.write_runtime()
+
+    def _set_role(self, role: str) -> None:
+        self.review["role"] = role
+        self._publish()
 
     async def _review_run(self, rid: str, pubkey: str, name: str, window_s: int, role: str,
                           fw_level: Optional[int], host: str, port: int,
-                          started_at: float) -> None:
+                          started_at: float, context: dict[str, Any], log: _LiveLog) -> None:
         cancel = self._cancel
         self._window_s = window_s
         snapshot: Optional[dict] = None
         facts: Optional[dict] = None
         error: Optional[str] = None
         outcome = "done"
+        sources: dict[str, dict] = self.review["sources"]
+        cs_task: Optional[asyncio.Task] = None
+        cs_deadline = 0.0
+        cs_raw: dict[str, Optional[dict]] = {}
+        meshlens_ctx: Optional[dict] = None
         try:
+            # Context first, before the companion is touched. CoreScope runs as its own task
+            # (C5): nothing on the mesh side ever waits for it until cleanup is over.
+            cs_task, cs_deadline = self._start_corescope(pubkey, context, log, sources, cs_raw)
+            meshlens_ctx = await self._read_meshlens(pubkey, context, log, sources)
             # prepare put it on the ledger; this only re-adds it if it went missing since.
             entry = await self._ensure_tracked(pubkey, name, self.advisor_key)
             start_since = entry["since"] if entry else None
@@ -778,6 +1085,7 @@ class Service:
                     else:
                         comp = self._companion(host, port, contracts.MAX_MESH_REQUESTS_PER_REVIEW
                                                - C.REVOKE_RESERVE)
+                        self._review_comps.append(comp)
                         session = comp
                         # The start login is the session's first request: its "not admin" is
                         # trustworthy if nothing to this repeater went unanswered before it.
@@ -796,7 +1104,8 @@ class Service:
                         snapshot, facts = await collect(
                             comp, pubkey=pubkey, name=name, window_s=window_s, page_role=role,
                             progress=self._on_progress, cancel=cancel,
-                            on_admin=on_admin, on_not_admin=on_not_admin)
+                            on_admin=on_admin, on_not_admin=on_not_admin, events=log,
+                            on_role=self._set_role)
                 except Hijacked:
                     outcome, error = "failed", HIJACKED
                 except CompanionError as exc:
@@ -812,16 +1121,30 @@ class Service:
                 finally:
                     # A1: on every path, the last thing on the mesh is the self-revoke.
                     try:
+                        self._close_open_phases(log, error or (
+                            "the review was cancelled" if outcome == "cancelled" else None))
+                        log.phase("cleanup", "running")
                         setperm_first = await self._end_action(pubkey, role, facts)
                         if setperm_first is not None:
                             self._on_progress("setperm", 0.98)
-                            await self._revoke_target(comp, pubkey, name, host, port,
-                                                      setperm_first=setperm_first)
+                            result = await self._revoke_target(comp, pubkey, name, host, port,
+                                                               setperm_first=setperm_first,
+                                                               log=log)
+                            log.phase("cleanup", "done", result=result)
+                        else:
+                            log.phase("cleanup", "skipped",
+                                      reason="no admin access to remove: its entry was"
+                                      " already cleared")
                     finally:
                         if comp is not None:
                             if comp.own_pubkey_hex:
                                 self._set_advisor_key(comp.own_pubkey_hex)
                             await self._close(comp)
+            # Only now, with the mesh session over and Advisor's access dealt with, does the
+            # review wait for CoreScope, for what is left of its wall budget (C5).
+            if cs_task is not None:
+                await self._finish_corescope(cs_task, cs_deadline, log, sources)
+                cs_task = None
             if facts is not None and facts.get("stopped") == "cancelled":
                 outcome = "cancelled"
             elif facts is not None and facts.get("stopped") == "hijacked":
@@ -830,13 +1153,15 @@ class Service:
             if snapshot is not None:
                 if snapshot["firmware"].get("level") is None:
                     snapshot["firmware"]["level"] = fw_level
+                snapshot["context"] = self._context_for(sources, meshlens_ctx, cs_raw)
                 try:
                     report = await self._analyse(rid, pubkey, name, snapshot, started_at,
-                                                 window_s)
+                                                 window_s, log, sources)
                 except Exception:
                     logger.exception("review %s: analysis failed", rid)
                     if outcome == "done":
                         outcome, error = "failed", "could not work out the findings"
+            log.finalise()
             self.review.update(state=outcome, error=error, report=report, step=None,
                                eta_s=None, progress=1.0 if outcome == "done" else
                                self.review.get("progress", 0.0))
@@ -848,10 +1173,203 @@ class Service:
             logger.exception("review %s failed", rid)
             self.review.update(state="failed", error="unexpected error", eta_s=None)
         finally:
+            if cs_task is not None and not cs_task.done():
+                cs_task.cancel()
             self.write_runtime()
 
+    # ---------------------------------------------------------------- context sources
+
+    @staticmethod
+    def _close_open_phases(log: _LiveLog, reason: Optional[str]) -> None:
+        """Phases the session never reached are skipped, with why (a failure, a cancel)."""
+        for phase in ("login", "identify", "neighbours", "settings", "counters"):
+            if log.phase_state(phase) in ("todo", "running"):
+                log.phase(phase, "skipped", reason=reason or "the session ended early")
+        for seq in log.in_flight("repeater"):
+            log.finish(seq, "failed")
+
+    async def _read_meshlens(self, pubkey: str, context: dict[str, Any], log: _LiveLog,
+                             sources: dict[str, dict]) -> Optional[dict]:
+        """Mesh Lens's file, read-only, in a thread (C10). Its facts go on the board."""
+        if not context["meshlens"]:
+            return None
+        seq = log.start("neighbours", "meshlens", "meshlens", step_text("meshlens", "title"),
+                        why=step_text("meshlens", "why"), request="read meshlens/data/runtime.json")
+        try:
+            status, ctx = await asyncio.to_thread(read_meshlens, self._plugins_dir(), pubkey,
+                                                  now=time.time())
+        except Exception as exc:        # never fails the review (C5 applies here too)
+            logger.warning("Mesh Lens read failed (%s)", type(exc).__name__)
+            status, ctx = _source("invalid", "file could not be read"), None
+        sources["meshlens"] = dict(status)
+        if status["state"] != "used" or ctx is None:
+            state = "skipped" if status["state"] == "not_installed" else "failed"
+            log.finish(seq, state, reply=status["detail"], takeaway={
+                "not_installed": "Mesh Lens isn't installed: carrying on without it",
+                "stale": "Mesh Lens's data is old: not used",
+            }.get(status["state"], "Mesh Lens's data couldn't be used"))
+            return None
+        parts = []
+        target = ctx.get("target")
+        if target is not None:
+            parts.append("it has its position")
+            log.learn("links", "Mesh Lens knows its position", ["meshlens"], key="ml.pos")
+        for n in (1, 2, 3):
+            group = ctx["collisions"].get(str(n)) or []
+            active = sum(1 for g in group if g.get("active"))
+            if group:
+                log.learn("path_ids", "%s its first %s (%d active)" % (
+                    _fmt_n(len(group), "other repeater shares", "other repeaters share"),
+                    _fmt_n(n, "byte", "bytes"), active), ["meshlens"], key="ml.coll%d" % n)
+        coll1 = len(ctx["collisions"].get("1") or [])
+        parts.append("%s its first byte" % _fmt_n(coll1, "other repeater shares",
+                                                    "other repeaters share"))
+        what = "; ".join(parts)
+        log.finish(seq, "answered", reply="%s with a position" % _fmt_n(
+            len(ctx["nodes"]), "repeater", "repeaters"), topic="path_ids",
+            takeaway=step_text("meshlens", "takeaway", what=what[:1].upper() + what[1:]))
+        return ctx
+
+    def _start_corescope(self, pubkey: str, context: dict[str, Any], log: _LiveLog,
+                         sources: dict[str, dict], raw: dict[str, Optional[dict]]
+                         ) -> tuple[Optional[asyncio.Task], float]:
+        cfg = context["corescope"]
+        deadline = time.monotonic() + contracts.CORESCOPE_REVIEW_BUDGET_S
+        if not cfg["enabled"]:
+            log.phase("history", "skipped", reason="CoreScope is off")
+            return None, deadline
+        try:
+            instance = canonical_instance(cfg["url"])       # C8: validated on every use
+        except CoreScopeError:
+            sources["corescope"] = _source("invalid", CORESCOPE_INVALID)
+            log.phase("history", "skipped", reason=CORESCOPE_INVALID)
+            return None, deadline
+        client = self._corescope_for(instance)
+        client.begin_review()
+        sources["corescope"] = _source("used", "asking", None, client.instance)
+        task = asyncio.get_running_loop().create_task(
+            self._corescope_run(client, pubkey, log, sources, raw))
+        return task, deadline
+
+    async def _corescope_run(self, client: CoreScope, pubkey: str, log: _LiveLog,
+                             sources: dict[str, dict], raw: dict[str, Optional[dict]]) -> None:
+        """The review's CoreScope lookups, in priority order, within the wall budget."""
+        try:
+            await asyncio.wait_for(self._corescope_fetch(client, pubkey, log, sources, raw),
+                                   contracts.CORESCOPE_REVIEW_BUDGET_S)
+        except asyncio.TimeoutError:
+            self._corescope_gave_up(log, sources, client.instance)
+        except Exception as exc:        # C5: never fails the review
+            logger.warning("CoreScope lookups failed (%s)", type(exc).__name__)
+            self._corescope_gave_up(log, sources, client.instance, "connect")
+
+    async def _corescope_fetch(self, client: CoreScope, pubkey: str, log: _LiveLog,
+                               sources: dict[str, dict], raw: dict[str, Optional[dict]]) -> None:
+        instance = client.instance
+        failure: Optional[str] = None
+        not_found = False
+        history = 0
+        for kind in contracts.CORESCOPE_REVIEW_ORDER:
+            phase = "history" if kind in _HISTORY_KINDS else "neighbours"
+            if phase == "history" and log.phase_state("history") == "todo":
+                log.phase("history", "running")
+            text = "corescope." + kind
+            seq = log.start(phase, text, "corescope", step_text(text, "title"),
+                            why=step_text(text, "why"),
+                            request="GET " + path_for(kind, pubkey), instance=instance)
+            try:
+                body = await client.fetch(kind, pubkey, bucket="review")
+            except CoreScopeError as exc:
+                if exc.category == "budget":
+                    log.finish(seq, "skipped", reply="call budget used up",
+                               takeaway="Not asked: CoreScope's call budget is used up")
+                    failure = failure or ("budget" if not raw else None)
+                else:
+                    log.finish(seq, "failed", reply=exc.category)
+                    failure = exc.category
+                break
+            if body is None:
+                if not raw:         # the first answer is a 404: it doesn't know the repeater
+                    log.finish(seq, "answered", reply="not found (404)",
+                               takeaway="CoreScope doesn't know this repeater")
+                    not_found = True
+                    break
+                log.finish(seq, "answered", reply="no data (404)", takeaway="No data")
+                continue
+            raw[kind] = body
+            if phase == "history":
+                history += 1
+            try:
+                reply, takeaway, learned = _corescope_summary(kind, to_context(instance,
+                                                                                {kind: body}))
+            except Exception:
+                reply, takeaway, learned = "answered", "Answered", None
+            log.finish(seq, "answered", reply=reply,
+                       takeaway=step_text(text, "takeaway", what=takeaway),
+                       topic=learned[0] if learned else None)
+            if learned:
+                log.learn(learned[0], learned[2], ["corescope"], key=learned[1])
+        if not_found:
+            sources["corescope"] = _source("not_found", "doesn't know this repeater", None,
+                                           instance)
+        elif raw:
+            sources["corescope"] = _source("used", _fmt_n(len(raw), "answer", "answers"),
+                                           time.time(), instance)
+        else:
+            sources["corescope"] = _source("unreachable", failure or "no answer", None,
+                                           instance)
+        if log.phase_state("history") in ("todo", "running"):
+            if history:
+                log.phase("history", "done", result="%d of %d answered" % (
+                    history, len(_HISTORY_KINDS)))
+            else:
+                log.phase("history", "skipped", reason={
+                    "budget": "CoreScope's call budget is used up",
+                }.get(failure or "", "CoreScope doesn't know this repeater" if not_found
+                      else "CoreScope didn't answer" if failure else "no history asked"))
+        self._publish()
+
+    def _corescope_gave_up(self, log: _LiveLog, sources: dict[str, dict], instance: str,
+                           category: str = "timeout") -> None:
+        for seq in log.in_flight("corescope"):
+            log.finish(seq, "failed", reply=category)
+        sources["corescope"] = _source("unreachable", category, None, instance)
+        if log.phase_state("history") in ("todo", "running"):
+            log.phase("history", "skipped", reason="CoreScope didn't answer in time")
+
+    async def _finish_corescope(self, task: asyncio.Task, deadline: float, log: _LiveLog,
+                                sources: dict[str, dict]) -> None:
+        """After cleanup: give the CoreScope task what is left of its wall budget (C5), then
+        cancel it and call the source unreachable."""
+        remaining = max(0.0, deadline - time.monotonic())
+        done, _ = await asyncio.wait({task}, timeout=remaining)
+        if done:
+            return
+        task.cancel()
+        await asyncio.wait({task}, timeout=1.0)
+        instance = (sources.get("corescope") or {}).get("instance") or ""
+        self._corescope_gave_up(log, sources, instance)
+
+    @staticmethod
+    def _context_for(sources: dict[str, dict], meshlens_ctx: Optional[dict],
+                     cs_raw: dict[str, Optional[dict]]) -> dict[str, Any]:
+        """snapshot["context"] (Revision 3): a source's data only when it was used."""
+        cs_state = sources["corescope"]
+        corescope = None
+        if cs_state["state"] == "used" and cs_raw and cs_state.get("instance"):
+            try:
+                corescope = to_context(cs_state["instance"], dict(cs_raw))
+            except Exception as exc:
+                logger.warning("CoreScope data unusable (%s)", type(exc).__name__)
+                sources["corescope"] = _source("unreachable", "not_corescope", None,
+                                               cs_state.get("instance"))
+        return {"sources": {k: dict(v) for k, v in sources.items()},
+                "meshlens": meshlens_ctx if sources["meshlens"]["state"] == "used" else None,
+                "corescope": corescope}
+
     async def _analyse(self, rid: str, pubkey: str, name: str, snapshot: dict,
-                       started_at: float, window_s: int) -> dict[str, Any]:
+                       started_at: float, window_s: int, log: _LiveLog,
+                       sources: dict[str, dict]) -> dict[str, Any]:
         self._on_progress("analyse", 0.99)
         findings = run_rules(snapshot)  # type: ignore[arg-type]
         finished = self._clock()
@@ -867,9 +1385,11 @@ class Service:
                 report["previous"] = {"review_id": prev["review_id"],
                                       "finished_at": prev.get("finished_at"),
                                       "counts": _counts(prev)}
-            await asyncio.to_thread(self.store.save_review, report, snapshot,
+            log.finalise()
+            events = {**log.to_json(), "sources": {k: dict(v) for k, v in sources.items()}}
+            await asyncio.to_thread(self.store.save_review, report, _stored_snapshot(snapshot),
                                     started_at=started_at, window_s=window_s,
-                                    role=snapshot["role"])
+                                    role=snapshot["role"], events=events)
             await self._refresh_pins()
         return report
 
@@ -929,32 +1449,86 @@ class Service:
             await self._sleep(min(remaining, 0.25))
 
     async def _check(self, comp: AdvisorCompanion, pubkey: str,
-                     cancel: Optional[asyncio.Event]) -> str:
+                     cancel: Optional[asyncio.Event], log: Optional[_LiveLog] = None) -> str:
         """A blank login whose answer can be trusted: "admin", "not_admin" or "no_reply";
         "deferred" (nothing sent) when the quiet wait was cut short by stop() or cancel."""
         if not await self._wait_until(self._quiet_at(comp, pubkey), cancel):
+            if log is not None:
+                log.note("cleanup", "confirm", "advisor", step_text("confirm", "title"),
+                         takeaway="Not sent: the review stopped first; Advisor checks later")
             return "deferred"
-        return (await comp.login_blank(pubkey))["outcome"]
+        seq = None
+        if log is not None:
+            seq = log.start("cleanup", "confirm", "repeater", step_text("confirm", "title"),
+                            why=step_text("confirm", "why"), request="login (blank password)")
+        outcome = (await comp.login_blank(pubkey))["outcome"]
+        if log is not None and seq is not None:
+            if outcome == "no_reply":
+                log.finish(seq, "no_answer", takeaway=step_text("confirm", "none"))
+            else:
+                log.finish(seq, "answered", reply="logged in as " + (
+                    "admin" if outcome == "admin" else "not admin"),
+                    takeaway=step_text("confirm", "takeaway", what=(
+                        "Still admin: Advisor keeps trying" if outcome == "admin"
+                        else "Not admin any more: Advisor's access is gone")))
+        return outcome
+
+    async def _setperm(self, comp: AdvisorCompanion, pubkey: str, entry_key: Optional[str],
+                       log: Optional[_LiveLog]) -> bool:
+        """``setperm <own key> 0`` (A1), resent once when it gets no answer and the session
+        can still afford the resend and the check. True when the reply proves the removal
+        (C12): exactly "OK", stamped no earlier than this session's own login to the
+        repeater, from the key the ledger entry is about."""
+        own = comp.own_pubkey_hex
+        assert own is not None
+        command = contracts.revoke_command(own)
+        for attempt in ("setperm", "setperm.resend"):
+            seq = None
+            if log is not None:
+                seq = log.start("cleanup", "setperm", "repeater", step_text(attempt, "title"),
+                                why=step_text(attempt, "why"), request=command)
+            reply = await comp.cli_reply(pubkey, command)
+            if reply is None:
+                if log is not None and seq is not None:
+                    log.finish(seq, "no_answer", takeaway=step_text(attempt, "none"))
+                if attempt == "setperm" and comp.request_budget - comp.mesh_requests >= 2:
+                    continue
+                return False
+            text, ts = reply
+            login_ts = comp.last_login_server_time.get(pubkey)
+            proof = (text == "OK" and login_ts is not None and ts >= login_ts
+                     and entry_key is not None and entry_key == own)
+            if log is not None and seq is not None:
+                log.finish(seq, "answered", reply=text, takeaway=step_text(
+                    attempt, "takeaway",
+                    what="The repeater confirmed: Advisor's access is removed" if proof
+                    else "Not taken as proof on its own; the check decides"))
+            return proof
+        return False
 
     async def _revoke_procedure(self, comp: AdvisorCompanion, pubkey: str, *,
                                 setperm_first: bool,
-                                cancel: Optional[asyncio.Event] = None) -> str:
-        """[check; if admin:] setperm <own key> 0, wait CONFIRM_DELAY_S, check. Returns the
-        last check's outcome ("deferred" if a wait was cut short)."""
+                                cancel: Optional[asyncio.Event] = None,
+                                entry_key: Optional[str] = None,
+                                log: Optional[_LiveLog] = None) -> str:
+        """[check; if admin:] setperm <own key> 0; "revoked" when its reply proves it (C12),
+        else wait CONFIRM_DELAY_S and check. Returns the outcome ("deferred" if a wait was
+        cut short)."""
         if not setperm_first:
-            outcome = await self._check(comp, pubkey, cancel)
+            outcome = await self._check(comp, pubkey, cancel, log)
             if outcome != "admin":
                 return outcome
-        assert comp.own_pubkey_hex is not None
-        await comp.cli(pubkey, contracts.revoke_command(comp.own_pubkey_hex))  # reply ignored
+        if await self._setperm(comp, pubkey, entry_key, log):
+            return "revoked"
         if not await self._wait_until(time.monotonic() + C.CONFIRM_DELAY_S, cancel):
             return "deferred"
-        return await self._check(comp, pubkey, cancel)
+        return await self._check(comp, pubkey, cancel, log)
 
     async def _revoke_target(self, comp: Optional[AdvisorCompanion], pubkey: str, name: str,
-                             host: str, port: int, *, setperm_first: bool) -> None:
+                             host: str, port: int, *, setperm_first: bool,
+                             log: Optional[_LiveLog] = None) -> str:
         """The end of a review: on the review's own session if it is still usable (it kept
-        REVOKE_RESERVE requests back), else on a fresh one."""
+        REVOKE_RESERVE requests back), else on a fresh one. Returns a one-line result."""
         key = (comp.own_pubkey_hex if comp is not None else None) or self.advisor_key
         entry = await self._ensure_tracked(pubkey, name, key)
         if comp is not None:
@@ -969,6 +1543,7 @@ class Service:
             try:
                 if session is None:
                     fresh = session = self._companion(host, port, C.REVOKE_BUDGET)
+                    self._review_comps.append(fresh)
                     await self._open(session)
                     await session.ensure_contact(pubkey, name)
                 else:
@@ -976,11 +1551,15 @@ class Service:
                 if entry is not None and session.own_pubkey_hex != entry["advisor_key"]:
                     outcome = "key_changed"     # the check would say nothing about that key
                 else:
-                    outcome = await self._revoke_procedure(session, pubkey,
-                                                           setperm_first=setperm_first)
+                    outcome = await self._revoke_procedure(
+                        session, pubkey, setperm_first=setperm_first,
+                        entry_key=entry["advisor_key"] if entry is not None else None, log=log)
                 break
             except CompanionError as exc:
                 logger.info("self-revoke attempt failed (%s)", type(exc).__name__)
+                if log is not None:
+                    for seq in log.in_flight("repeater"):
+                        log.finish(seq, "failed")
             finally:
                 if fresh is not None:
                     await self._close(fresh)
@@ -988,16 +1567,26 @@ class Service:
             await self._record_check(pubkey, outcome, entry)
         else:
             logger.warning("self-revoke not recorded: the ledger can't be used")
+        return {
+            "revoked": "access removed: the repeater said OK",
+            "not_admin": "access removed and confirmed",
+            "admin": "still admin: Advisor keeps trying (see the banner)",
+            "no_reply": "not confirmed: no answer to the check (see the banner)",
+            "deferred": "not checked yet: Advisor checks again later",
+            "key_changed": "Advisor's key changed: remove the old one by hand",
+        }.get(outcome or "", "couldn't use the companion: Advisor tries again later")
 
     async def _record_check(self, pubkey: str, outcome: Optional[str], entry: dict) -> None:
         """Write a check's outcome. Only "not_admin" clears, and only if the entry wasn't
         re-armed (a newer ``since``) after ``entry`` was read. Anything else keeps it, with
-        a status, an error and the next retry time (backoff)."""
-        if outcome == "not_admin":
+        a status, an error and the next retry time (backoff). "revoked" (a setperm reply that
+        proves the removal, C12) clears the same way."""
+        if outcome in ("not_admin", "revoked"):
             cleared = await self._ledger_call(
                 functools.partial(self.ledger.clear, pubkey, if_since_le=entry["since"]))
             if cleared:
-                logger.info("admin access removed and confirmed")
+                logger.info("admin access removed and %s",
+                            "acknowledged" if outcome == "revoked" else "confirmed")
             else:
                 logger.info("access check passed but the entry changed meanwhile; kept")
             await self._refresh_pending()
@@ -1093,7 +1682,8 @@ class Service:
             else:
                 await comp.ensure_contact(pubkey, entry["name"])
                 outcome = await self._revoke_procedure(comp, pubkey, setperm_first=False,
-                                                       cancel=cancel)
+                                                       cancel=cancel,
+                                                       entry_key=entry["advisor_key"])
         except CompanionError as exc:
             logger.info("ledger retry attempt failed (%s)", type(exc).__name__)
         finally:
@@ -1242,8 +1832,16 @@ class Service:
             "ledger": {"pending": [dict(e) for e in self._pending]},
             "pins": dict(self._pins),
             "limits": self.limits_payload(),
-            "review": dict(self.review),
+            "review": self.review_payload(),
+            "context_status": self.context_status(),
         }
+
+    def review_payload(self) -> dict[str, Any]:
+        review = dict(self.review)
+        if self._log is not None and review.get("review_id"):
+            review.update(self._log.to_json())
+            review["mesh_requests"] = sum(c.mesh_requests for c in self._review_comps)
+        return review
 
     def write_runtime(self) -> None:
         self._expire_results()

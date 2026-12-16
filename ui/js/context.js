@@ -199,7 +199,7 @@ function drawContext() {
 
   // Test asks the service about the SAVED server, so it waits for unsaved changes.
   const savedUrl = saved.pick === CS_OTHER ? checkCsUrl(saved.other).url : 'https://' + saved.pick;
-  const why = CX.test.busy ? '' : dirty ? 'Save first: Test checks the saved server.' : !savedUrl ? 'Save a valid server address first.' : !running() ? 'The Advisor service isn’t running.' : '';
+  const why = CX.test.busy ? '' : dirty ? 'Save first: Test checks the saved server.' : !saved.csOn ? 'Turn CoreScope on and save to test it.' : !savedUrl ? 'Save a valid server address first.' : !running() ? 'The Advisor service isn’t running.' : '';
   cxEls.test.disabled = CX.test.busy || !!why;
   cxEls.test.setAttribute('aria-busy', CX.test.busy ? 'true' : 'false');
   cxEls.test.textContent = CX.test.busy ? 'Testing…' : 'Test';

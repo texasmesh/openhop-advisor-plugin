@@ -45,3 +45,7 @@ REPORT_MAX_BYTES = 256 * 1024   # also the cap on any single mailbox result
 RESULT_TTL_S = 120.0            # `report` / `history` results: kept in runtime.json this long
 REVIEW_ERROR_MAX = 200
 SHUTDOWN_GRACE_S = 0.5          # run() waits this long for tasks after stop()
+
+# The live review view and context sources (Revision 3).
+REVIEW_WRITE_MIN_S = 1.0        # runtime.json rewrites during a review, at most this often
+CONTEXT_STATUS_EVERY_S = 60.0   # Mesh Lens's status for the Settings card
