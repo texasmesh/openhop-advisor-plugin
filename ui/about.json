@@ -2,9 +2,9 @@
   "schema": 1,
   "name": "Advisor",
   "id": "advisor",
-  "version": "0.0.1b0",
+  "version": "0.0.2b0",
   "repository": "zfouts/openhop-advisor-plugin",
-  "summary": "Advisor reviews a MeshCore repeater you operate, over the mesh, and tells you what to change: noise floor, channel load, neighbours, delays, flood limits, duty cycle and more, with the commands to run. It uses its own openHop companion (bound to 127.0.0.1, never advertises). Reviews are guest by default; an admin review for settings is opt-in, and afterwards Advisor removes its own access. It never changes configuration, never sees your password, and contacts nothing outside openHop and the mesh.",
+  "summary": "Advisor reviews a MeshCore repeater you operate, over the mesh, and tells you what to change: noise floor, channel load, neighbours, delays, flood limits, duty cycle and more, with the commands to run. It uses its own openHop companion (bound to 127.0.0.1, never advertises). Reviews are guest by default; an admin review for settings is opt-in, and afterwards Advisor removes its own access. It never changes configuration, never sees your password, and contacts nothing outside openHop and the mesh unless you turn on CoreScope (off by default). It shows every step of a review as it happens, and can add optional context from Mesh Lens (local) and CoreScope.",
   "copyright": "Copyright (c) 2026 openhop-advisor-plugin contributors",
   "license": {
     "spdx": "MIT",
@@ -28,7 +28,14 @@
       "url": "https://github.com/zfouts/openhop-advisor-plugin/issues"
     }
   ],
-  "services": [],
+  "services": [
+    {
+      "name": "CoreScope (optional, off by default)",
+      "used_for": "Public data about the repeater you review: how others hear it, and its noise, battery and clock history. The instance is your choice; calls are made by Advisor's service, not your browser",
+      "terms": "Run by its operators under their own terms; CoreScope is GPL-3.0 and Advisor calls only its public API (no code used). The operator sees the reviewed repeater's public key, your public IP address and the User-Agent openhop-advisor/0.0",
+      "url": "https://github.com/Kpa-clawbot/CoreScope"
+    }
+  ],
   "egress": [
     {
       "to": "openHop on this repeater (the page's requests to its API, with your openHop sign-in; stays on this machine)",
@@ -44,6 +51,16 @@
       "to": "The repeater you chose, over the mesh (radio)",
       "what": "Short encrypted requests: login, status, telemetry, neighbours, owner info and, in an admin review, read-only settings commands. After an admin review, setperm <Advisor's own key> 0, which removes Advisor's own access (the only write). Up to 45 requests per review; one review at a time, 6 per hour, one per repeater per 10 minutes",
       "when": "Only while you run a review, and when retrying an access removal"
+    },
+    {
+      "to": "Mesh Lens's runtime file on this repeater (meshlens/data/runtime.json in the plugins folder; read-only local file read; stays on this machine)",
+      "what": "Nothing is sent. Advisor reads node positions and path-ID collisions if the file is fresh (under 10 minutes) and at most 4 MiB; it never writes to it",
+      "when": "During a review, if Mesh Lens context is on (the default)"
+    },
+    {
+      "to": "The CoreScope instance you choose (scope.txme.sh, analyzer.meshtexas.org or an https address you type), over the internet. Only if you turn CoreScope on; off by default",
+      "what": "GET requests for public data about the reviewed repeater: its public key in the address (nodes, health, reach, neighbors, analytics, battery, clock-skew, observer metrics) and /api/stats for Test. The server sees your public IP address and the User-Agent openhop-advisor/0.0. No Advisor key, names, cookies or passwords. Slow lookups appear on CoreScope's public /api/perf page. Made by Advisor's service, only to public addresses over https with certificate checks",
+      "when": "During a review and when you press Test. At most 6 calls per review, 30 per hour, Test 10 per hour (one per 10 s), 40 per hour overall; cached in memory for 10 minutes"
     },
     {
       "to": "openHop's plugin manager on this repeater (local socket plugin-manager.sock)",
@@ -90,6 +107,10 @@
       "url": "https://github.com/openhop-dev"
     },
     {
+      "text": "CoreScope (GPL-3.0), the public mesh analyser Advisor can query when you turn it on. Advisor calls only its public API; no CoreScope code is used or included.",
+      "url": "https://github.com/Kpa-clawbot/CoreScope"
+    },
+    {
       "text": "openhop-plugin-starter, the template this plugin was made from.",
       "url": "https://github.com/zfouts/openhop-plugin-starter"
     },
@@ -102,6 +123,6 @@
   "sbom": {
     "format": "CycloneDX 1.5",
     "components": 2,
-    "url": "https://github.com/zfouts/openhop-advisor-plugin/releases/download/v0.0.1b0/sbom.cdx.json"
+    "url": "https://github.com/zfouts/openhop-advisor-plugin/releases/download/v0.0.2b0/sbom.cdx.json"
   }
 }
