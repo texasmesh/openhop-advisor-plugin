@@ -27,7 +27,8 @@ import pytest
 
 from advisor import corescope
 from advisor.corescope import (
-    CoreScope, CoreScopeError, canonical_instance, is_public, path_for, to_context)
+    CoreScope, CoreScopeBudget, CoreScopeError, canonical_instance, is_public, path_for,
+    to_context)
 
 FIXTURES = Path(__file__).parent / "fixtures" / "corescope"
 KEY = "dddd9b0a1c2e3f405162738495a6b7c8d9e0f1a2b3c4d5e6f708192a3b4c5d6e"
@@ -60,7 +61,16 @@ def test_canonical_rejects(url):
 
 
 def test_canonical_idna():
-    assert canonical_instance("https://scоpe.txme.sh/").startswith("xn--")   # Cyrillic о
+    # The page sends A-labels (new URL); an A-label is taken as-is, Unicode never.
+    assert canonical_instance("https://xn--scpe-65d.txme.sh/") == "xn--scpe-65d.txme.sh"
+    assert canonical_instance("https://XN--Strae-oqa.de") == "xn--strae-oqa.de"   # straße
+    for url in ("https://sc\u043epe.txme.sh/",          # Cyrillic о
+                "https://stra\u00dfe.de",              # IDNA 2003 would make it strasse.de
+                "https://scope.txme.sh\u00a0",         # no-break space
+                "https://\uff53cope.txme.sh"):         # fullwidth s
+        with pytest.raises(CoreScopeError) as e:
+            canonical_instance(url)
+        assert e.value.category == "invalid_url"
     assert canonical_instance("https://SCOPE.txme.sh") == "scope.txme.sh"
     assert canonical_instance("HTTPS://scope.txme.sh:443/") == "scope.txme.sh"
     assert canonical_instance("https://scope.txme.sh.") == "scope.txme.sh"
@@ -72,9 +82,20 @@ def test_canonical_idna():
     "169.254.1.1", "::1", "::ffff:7f00:1", "2002:7f00:1::", "64:ff9b::a00:1", "fe80::1",
     "fc00::1", "240.0.0.1", "0.0.0.0", "224.0.0.1", "::7f00:1", "64:ff9b:1::1",
     "192.0.0.8", "172.16.5.4", "192.168.1.1", "255.255.255.255", "ff02::1", "::",
-    "2001:0:4136:e378:8000:63bf:3fff:fdd2", "::ffff:10.1.2.3", "fd00::1", "2001:db8::1"])
+    "2001:0:4136:e378:8000:63bf:3fff:fdd2", "::ffff:10.1.2.3", "fd00::1", "2001:db8::1",
+    "fec0::1", "feff:ffff::1", "fec0:1::1"])
 def test_not_public(ip):
     assert not is_public(ipaddress.ip_address(ip))
+
+
+def test_local_gua_prefixes_are_refused(monkeypatch):
+    ip = ipaddress.ip_address("2a01:4f8:1200::10")
+    assert corescope.LOCAL_GUA_PREFIXES == () and is_public(ip)
+    monkeypatch.setattr(corescope, "LOCAL_GUA_PREFIXES", ("2a01:4f8:1200::/40",))
+    assert not is_public(ip)
+    assert not is_public(ipaddress.ip_address("2002:7f00:1::"))      # still refused
+    assert is_public(ipaddress.ip_address("2a01:4f8:1300::10"))      # outside the prefix
+    assert is_public(ipaddress.ip_address("1.1.1.1"))                # other family untouched
 
 
 @pytest.mark.parametrize("ip", ["1.1.1.1", PUBLIC, "2606:4700:4700::1111", "::ffff:1.1.1.1"])
@@ -425,6 +446,78 @@ def test_test_button_once_per_10s_and_10_per_hour():
     clock.t += 10
     assert cs.budget_left("test") == 0
     assert cs.paths == ["/api/stats"] * 10
+
+
+def test_budget_is_shared_by_every_client_that_gets_it():
+    """C6: the hourly budgets live in one CoreScopeBudget, so a new client (another instance,
+    or the same one after a toggle) doesn't start a fresh hour."""
+    clock = Clock()
+    budget = CoreScopeBudget(clock=clock)
+    tests = 0
+    for instance in ["scope.txme.sh", "analyzer.meshtexas.org"] * 5:
+        cs = CoreScope(instance, clock=clock, budget=budget)
+        assert cs.budget is budget
+
+        async def call(path):
+            return {"totalNodes": 1}
+        cs._call = call
+        asyncio.run(cs.test())
+        tests += 1
+        clock.t += 10
+    assert tests == 10
+    cs = CoreScope("scope.txme.sh", clock=clock, budget=budget)
+    with pytest.raises(CoreScopeError) as e:
+        asyncio.run(cs.test())
+    assert e.value.category == "budget"
+    # the per-review count is the client's (the review's), the hourly one the budget's
+    a, b = offline(clock), offline(clock)
+    a.budget = b.budget = budget
+    for kind in ["health", "reach", "neighbors", "analytics", "observer_metrics", "battery"]:
+        fetch(a, kind)
+    assert a.budget_left("review") == 0 and b.budget_left("review") == 6
+    assert len(budget.stamps()["review"]) == 6
+
+
+def test_budget_stamps_round_trip_and_are_vetted():
+    clock = Clock()
+    saved = []
+    budget = CoreScopeBudget(clock=clock, on_charge=lambda: saved.append(budget.stamps()))
+    budget.charge("review", 0)
+    clock.t += 10
+    budget.charge("test")
+    assert saved[-1] == {"review": [1000.0], "test": [1010.0]}
+    again = CoreScopeBudget(clock=clock, stamps=saved[-1])
+    assert again.left("test") == 0                      # within 10 s of the last Test
+    clock.t += 10
+    assert again.left("test") == 9 and again.left("review", 0) == 6
+    assert again.left("review", 6) == 0 and again.left("review", 5) == 1
+    junk = {"review": [1015.0, "x", True, None, float("nan"), float("inf"), 10**400, -1,
+                       1015.0 - 3600 * 2, 1015.0 + 3600 * 2], "test": "nope", "other": [1.0]}
+    assert CoreScopeBudget(clock=clock, stamps=junk).stamps() == {"review": [1015.0],
+                                                                  "test": []}
+    assert CoreScopeBudget(clock=clock, stamps=[1, 2]).stamps() == {"review": [], "test": []}
+    big = CoreScopeBudget(clock=clock, stamps={"review": [1015.0] * 500})
+    assert len(big.stamps()["review"]) == corescope.CORESCOPE_GLOBAL_PER_HOUR
+
+
+def test_budget_survives_the_clock_going_back():
+    clock = Clock()
+    budget = CoreScopeBudget(clock=clock)
+    budget.charge("test")
+    clock.t -= 5                                        # a stamp now 5 s in the future
+    assert budget.left("test") == 0
+    clock.t -= 1800
+    assert budget.left("test") == 9                     # still counted against the hour
+    clock.t -= 7200
+    assert budget.left("test") == 10                    # an hour away: dropped
+
+
+def test_numbers_too_big_for_a_float_are_dropped():
+    assert corescope._num(10**400, -1e300, 1e300) is None
+    assert corescope._ts(10**400) is None
+    ctx = to_context("scope.txme.sh", {"clock_skew": {"medianSkewSec": 10**400,
+                                                      "driftPerDaySec": 2}})
+    assert ctx["clock"] == {"median_skew_s": None, "drift_s_per_day": 2.0}
 
 
 def test_test_reports_nodes_only_when_sane():

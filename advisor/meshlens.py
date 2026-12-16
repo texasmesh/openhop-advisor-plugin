@@ -42,7 +42,10 @@ def _status(state: str, detail: str | None, updated_at: float | None = None) -> 
 def _num(v: object) -> float | None:
     if isinstance(v, bool) or not isinstance(v, (int, float)):
         return None
-    f = float(v)
+    try:
+        f = float(v)
+    except OverflowError:           # an int too big for a float (10**400)
+        return None
     return f if math.isfinite(f) else None
 
 

@@ -42,7 +42,8 @@ from .companion import (
     Hijacked,
 )
 from .contracts import NAME_MAX, PUBKEY_RE, REVIEW_ID_RE, ROLES, WINDOWS_S
-from .corescope import CoreScope, CoreScopeError, canonical_instance, path_for, to_context
+from .corescope import (
+    CoreScope, CoreScopeBudget, CoreScopeError, canonical_instance, path_for, to_context)
 from .events import EventLog
 from .ledger import KeyConflict, Ledger, LedgerError, LedgerFull
 from .manager import ManagerError, PluginManager, manager_socket
@@ -108,6 +109,7 @@ def _idle_review() -> dict[str, Any]:
 # Context sources (Revision 3). A CoreScope kind's events go in this phase.
 _HISTORY_KINDS = frozenset({"analytics", "observer_metrics", "battery", "clock_skew"})
 CORESCOPE_INVALID = "the CoreScope address isn't a valid https server address"
+CORESCOPE_CANCELLED = "review cancelled"
 _NO_KEY = "0" * 64          # Mesh Lens status check: any valid key (only the status is used)
 
 
@@ -300,9 +302,10 @@ class Service:
         self._log: Optional[_LiveLog] = None             # the current review's events
         self._review_comps: list[AdvisorCompanion] = []  # its sessions (mesh_requests)
         self._publish_handle: Optional[asyncio.TimerHandle] = None
-        # Context sources (Revision 3). One CoreScope client per configured instance, so its
-        # hourly budgets hold across reviews; replaced (cache and all) when the instance
-        # changes or CoreScope is turned off.
+        # Context sources (Revision 3). One CoreScope client per configured instance, dropped
+        # (with its cache) when the instance changes or CoreScope is turned off. The hourly
+        # budgets are not the client's: one CoreScopeBudget, kept in state.json, serves them
+        # all, so no change of instance, toggle or restart resets them (C6).
         self.context_cfg: dict[str, Any] = self._parse_context(None, [])
         self._corescope: Optional[CoreScope] = None
         self._meshlens_status: Optional[dict] = None
@@ -317,6 +320,12 @@ class Service:
         self._review_starts: list[float] = state["review_starts"]
         self._last_start: dict[str, float] = state["last_start"]
         self._retry_mesh: list[float] = state["retry_mesh"]   # ledger-retry mesh requests
+        self._cs_budget = CoreScopeBudget(clock=self._clock, stamps=state["corescope_calls"],
+                                          on_charge=self._save_state)
+        # The effective CoreScope instance (None while off or invalid) and when it last
+        # changed (C8), so the Settings card can say when the server was set.
+        self._cs_instance: Optional[str] = state["corescope_instance"]
+        self._cs_changed_at: Optional[float] = state["corescope_changed_at"]
 
         self.ledger = Ledger(str(self.data_dir / C.LEDGER_FILE))
         self._pending: list[dict] = []
@@ -427,9 +436,11 @@ class Service:
     def context_status(self) -> dict[str, Any]:
         cs = self.context_cfg["corescope"]
         state = "off" if not cs["enabled"] else "configured" if cs["instance"] else "invalid"
+        on = state == "configured"
         return {"meshlens": dict(self._meshlens_status) if self._meshlens_status else None,
                 "corescope": {"state": state,
-                              "instance": cs["instance"] if cs["enabled"] else None}}
+                              "instance": cs["instance"] if cs["enabled"] else None,
+                              "changed_at": self._cs_changed_at if on else None}}
 
     def _apply_context(self, context: dict[str, Any]) -> None:
         old = self.context_cfg
@@ -437,8 +448,11 @@ class Service:
         cs = context["corescope"]
         instance = cs["instance"] if cs["enabled"] else None
         if self._corescope is not None and self._corescope.instance != instance:
-            self._corescope.clear_cache()           # C6: instance changed, or turned off
-            self._corescope = None
+            self._corescope.clear_cache()           # C6: instance changed, or turned off;
+            self._corescope = None                  # the budget (shared) is untouched
+        if instance != self._cs_instance:           # C8: changed, turned on, or off
+            self._cs_instance, self._cs_changed_at = instance, self._clock()
+            self._save_state()
         if old["meshlens"] != context["meshlens"]:
             self._meshlens_status = None
             try:
@@ -451,7 +465,7 @@ class Service:
         if self._corescope is None or self._corescope.instance != instance:
             if self._corescope is not None:
                 self._corescope.clear_cache()
-            self._corescope = CoreScope(instance)
+            self._corescope = CoreScope(instance, budget=self._cs_budget)
         return self._corescope
 
     async def _check_manager(self) -> None:
@@ -1141,9 +1155,10 @@ class Service:
                                 self._set_advisor_key(comp.own_pubkey_hex)
                             await self._close(comp)
             # Only now, with the mesh session over and Advisor's access dealt with, does the
-            # review wait for CoreScope, for what is left of its wall budget (C5).
+            # review wait for CoreScope, for what is left of its wall budget (C5); a cancel
+            # stops it at once.
             if cs_task is not None:
-                await self._finish_corescope(cs_task, cs_deadline, log, sources)
+                await self._finish_corescope(cs_task, cs_deadline, log, sources, cancel)
                 cs_task = None
             if facts is not None and facts.get("stopped") == "cancelled":
                 outcome = "cancelled"
@@ -1331,24 +1346,33 @@ class Service:
 
     def _corescope_gave_up(self, log: _LiveLog, sources: dict[str, dict], instance: str,
                            category: str = "timeout") -> None:
+        cancelled = category == CORESCOPE_CANCELLED
         for seq in log.in_flight("corescope"):
             log.finish(seq, "failed", reply=category)
         sources["corescope"] = _source("unreachable", category, None, instance)
         if log.phase_state("history") in ("todo", "running"):
-            log.phase("history", "skipped", reason="CoreScope didn't answer in time")
+            log.phase("history", "skipped", reason="the review was cancelled" if cancelled
+                      else "CoreScope didn't answer in time")
 
     async def _finish_corescope(self, task: asyncio.Task, deadline: float, log: _LiveLog,
-                                sources: dict[str, dict]) -> None:
-        """After cleanup: give the CoreScope task what is left of its wall budget (C5), then
-        cancel it and call the source unreachable."""
+                                sources: dict[str, dict], cancel: asyncio.Event) -> None:
+        """After cleanup: give the CoreScope task what is left of its wall budget (C5), or
+        until the review is cancelled, then cancel it and call the source unreachable."""
         remaining = max(0.0, deadline - time.monotonic())
-        done, _ = await asyncio.wait({task}, timeout=remaining)
-        if done:
+        if not task.done() and not cancel.is_set():
+            waiter = asyncio.ensure_future(cancel.wait())
+            try:
+                await asyncio.wait({task, waiter}, timeout=remaining,
+                                   return_when=asyncio.FIRST_COMPLETED)
+            finally:
+                waiter.cancel()
+        if task.done():
             return
         task.cancel()
         await asyncio.wait({task}, timeout=1.0)
         instance = (sources.get("corescope") or {}).get("instance") or ""
-        self._corescope_gave_up(log, sources, instance)
+        self._corescope_gave_up(log, sources, instance,
+                                CORESCOPE_CANCELLED if cancel.is_set() else "timeout")
 
     @staticmethod
     def _context_for(sources: dict[str, dict], meshlens_ctx: Optional[dict],
@@ -1772,7 +1796,8 @@ class Service:
 
     def _load_state(self) -> dict[str, Any]:
         state: dict[str, Any] = {"advisor_key": None, "review_starts": [], "last_start": {},
-                                 "retry_mesh": []}
+                                 "retry_mesh": [], "corescope_calls": None,
+                                 "corescope_instance": None, "corescope_changed_at": None}
         try:
             data = json.loads((self.data_dir / C.STATE_FILE).read_text(encoding="utf-8"))
         except FileNotFoundError:
@@ -1793,6 +1818,17 @@ class Service:
         if isinstance(spent, list):
             state["retry_mesh"] = [float(t) for t in spent
                                    if isinstance(t, (int, float))][-C.RETRY_MESH_PER_HOUR * 2:]
+        state["corescope_calls"] = data.get("corescope_calls")    # vetted by CoreScopeBudget
+        cs = data.get("corescope_instance")
+        if isinstance(cs, dict) and isinstance(cs.get("instance"), str):
+            try:
+                state["corescope_instance"] = canonical_instance("https://" + cs["instance"])
+            except CoreScopeError:
+                pass
+            at = cs.get("changed_at")
+            if (state["corescope_instance"] and isinstance(at, (int, float))
+                    and not isinstance(at, bool) and 0 < at < 1e11):
+                state["corescope_changed_at"] = float(at)
         last = data.get("last_start")
         if isinstance(last, dict):
             state["last_start"] = {k: float(v) for k, v in list(last.items())[:100]
@@ -1806,7 +1842,11 @@ class Service:
         self._write_json(C.STATE_FILE, {"schema": 1, "advisor_key": self.advisor_key,
                                         "review_starts": self._review_starts,
                                         "last_start": self._last_start,
-                                        "retry_mesh": self._retry_mesh})
+                                        "retry_mesh": self._retry_mesh,
+                                        "corescope_calls": self._cs_budget.stamps(),
+                                        "corescope_instance": {
+                                            "instance": self._cs_instance,
+                                            "changed_at": self._cs_changed_at}})
 
     # ---------------------------------------------------------------- runtime.json
 

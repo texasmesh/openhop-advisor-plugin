@@ -1393,8 +1393,8 @@ def test_corescope_404_is_not_found(openhop, fixture_scope):
 def test_invalid_corescope_url_is_a_problem_and_an_invalid_source(openhop, fixture_scope):
     async def t(service, fake, rep):
         assert [p for p in service.problems if p.startswith("context.corescope.url")]
-        assert runtime(openhop)["context_status"]["corescope"] == {"state": "invalid",
-                                                                   "instance": None}
+        assert runtime(openhop)["context_status"]["corescope"] == {
+            "state": "invalid", "instance": None, "changed_at": None}
         await review(service)
         await wait_review(service)
         rt = runtime(openhop)["review"]
@@ -1415,7 +1415,7 @@ def blocking_scope(release: threading.Event):
 
     class Hanging(CoreScope):
         def __init__(self, instance, **kw):
-            super().__init__(instance, resolver=resolver, connector=connector)
+            super().__init__(instance, resolver=resolver, connector=connector, **kw)
     return Hanging
 
 
@@ -1598,7 +1598,7 @@ def test_corescope_client_is_kept_per_instance_and_dropped_when_off(openhop, fix
         service.reload_config()
         assert service._corescope is None and first._cache == {}
         assert runtime(openhop)["context_status"]["corescope"] == {
-            "state": "configured", "instance": "analyzer.meshtexas.org"}
+            "state": "configured", "instance": "analyzer.meshtexas.org", "changed_at": NOW}
         await ok(service, "corescope_test")
         second = service._corescope
         second._cache[("analyzer.meshtexas.org", "/x")] = (0.0, {})
@@ -1606,9 +1606,163 @@ def test_corescope_client_is_kept_per_instance_and_dropped_when_off(openhop, fix
                                          "port": fake.port}, context={"meshlens": True})
         service.reload_config()
         assert service._corescope is None and second._cache == {}
-        assert runtime(openhop)["context_status"]["corescope"] == {"state": "off",
-                                                                   "instance": None}
+        assert runtime(openhop)["context_status"]["corescope"] == {
+            "state": "off", "instance": None, "changed_at": None}
     with_fake(t, openhop, context=CS_ON)
+
+
+def _set_instance(openhop, fake, url, enabled=True):
+    write_config(openhop, companion={"name": "Advisor", "host": "127.0.0.1", "port": fake.port},
+                 context={"corescope": {"enabled": enabled, "url": url}})
+
+
+def test_corescope_budget_survives_instance_changes_and_toggles(openhop, fixture_scope):
+    """C6: switching the instance A -> B -> A, or off and on, between Tests never resets the
+    hourly budget: the 11th Test in the hour is `budget`."""
+    clock = Clock()
+    urls = [CS_URL, "https://analyzer.meshtexas.org"]
+
+    async def t(service, fake, rep):
+        for i in range(10):
+            _set_instance(openhop, fake, urls[i % 2])
+            service.reload_config()
+            if i == 4:                                  # and once off and on again
+                _set_instance(openhop, fake, urls[0], enabled=False)
+                service.reload_config()
+                assert service._corescope is None
+                _set_instance(openhop, fake, urls[i % 2])
+                service.reload_config()
+            assert (await ok(service, "corescope_test"))["ok"] is True, i
+            assert service._corescope.budget is service._cs_budget
+            clock.now += 10
+        _set_instance(openhop, fake, urls[0])
+        service.reload_config()
+        assert await ok(service, "corescope_test") == {"ok": False, "error": "budget"}
+        clock.now += 3600
+        assert (await ok(service, "corescope_test"))["ok"] is True
+    with_fake(t, openhop, clock=clock, context=CS_ON)
+
+
+def test_corescope_budget_survives_a_restart(openhop, fixture_scope):
+    clock = Clock()
+
+    async def t(service, fake, rep):
+        for _ in range(10):
+            assert (await ok(service, "corescope_test"))["ok"] is True
+            clock.now += 10
+    with_fake(t, openhop, clock=clock, context=CS_ON)
+    saved = json.loads((openhop.data / C.STATE_FILE).read_text())
+    assert saved["corescope_calls"] == {"review": [],
+                                        "test": [NOW + 10 * i for i in range(10)]}
+
+    async def again(service, fake, rep):            # a new Service on the same data dir
+        assert await ok(service, "corescope_test") == {"ok": False, "error": "budget"}
+        clock.now += 3600
+        assert (await ok(service, "corescope_test"))["ok"] is True
+        assert json.loads((openhop.data / C.STATE_FILE).read_text())["corescope_calls"] == {
+            "review": [], "test": [clock.now]}
+    with_fake(again, openhop, clock=clock, context=CS_ON)
+
+
+def test_corescope_review_calls_count_against_the_shared_budget(openhop, fixture_scope):
+    async def t(service, fake, rep):
+        await review(service, admin=True)
+        assert (await wait_review(service))["state"] == "done"
+        saved = json.loads((openhop.data / C.STATE_FILE).read_text())
+        assert len(saved["corescope_calls"]["review"]) == len(fixture_scope.calls) == 6
+        assert service._cs_budget.left("review") == 6           # a new review: 24 left
+        assert service._cs_budget.left("review", 6) == 0
+    with_fake(t, openhop, admin=True, context=CS_ON)
+
+
+def test_corescope_instance_changed_at(openhop, fixture_scope):
+    """C8: when the instance changes or CoreScope is turned on, the time is recorded, kept in
+    state.json and published for the Settings card; an unchanged config leaves it alone."""
+    clock = Clock()
+
+    def published():
+        return runtime(openhop)["context_status"]["corescope"]
+
+    def saved():
+        return json.loads((openhop.data / C.STATE_FILE).read_text())["corescope_instance"]
+
+    async def t(service, fake, rep):
+        assert published() == {"state": "configured", "instance": "scope.txme.sh",
+                               "changed_at": NOW}
+        assert saved() == {"instance": "scope.txme.sh", "changed_at": NOW}
+        clock.now += 100
+        service._raw_config = None                      # re-read the same config: no change
+        service.reload_config()
+        assert published()["changed_at"] == NOW
+        _set_instance(openhop, fake, "https://analyzer.meshtexas.org")
+        service.reload_config()
+        assert published() == {"state": "configured", "instance": "analyzer.meshtexas.org",
+                               "changed_at": NOW + 100}
+        clock.now += 100
+        _set_instance(openhop, fake, "https://analyzer.meshtexas.org", enabled=False)
+        service.reload_config()
+        assert published() == {"state": "off", "instance": None, "changed_at": None}
+        assert saved() == {"instance": None, "changed_at": NOW + 200}
+        clock.now += 100
+        _set_instance(openhop, fake, "https://analyzer.meshtexas.org")    # on again
+        service.reload_config()
+        assert published()["changed_at"] == NOW + 300
+        clock.now += 100
+        _set_instance(openhop, fake, "https://127.0.0.1")                 # invalid: not set
+        service.reload_config()
+        assert published() == {"state": "invalid", "instance": None, "changed_at": None}
+        _set_instance(openhop, fake, "https://Analyzer.meshtexas.org/")   # same A-label
+        service.reload_config()
+        assert published()["changed_at"] == NOW + 400
+    with_fake(t, openhop, clock=clock, context=CS_ON)
+
+    async def restarted(service, fake, rep):            # kept across a restart
+        clock.now += 1000
+        _set_instance(openhop, fake, "https://analyzer.meshtexas.org")
+        service.reload_config()
+        assert published()["changed_at"] == NOW + 400
+    with_fake(restarted, openhop, clock=clock,
+              context={"corescope": {"enabled": True, "url": "https://analyzer.meshtexas.org"}})
+
+
+@pytest.mark.parametrize("bad", [
+    {"instance": "127.0.0.1", "changed_at": NOW}, {"instance": 7, "changed_at": NOW},
+    {"instance": "scope.txme.sh", "changed_at": 10**400}, "x", None])
+def test_corescope_instance_state_is_vetted(openhop, bad):
+    (openhop.data / C.STATE_FILE).write_text(json.dumps({"corescope_instance": bad}))
+    service = make(openhop)
+    assert service._cs_instance in (None, "scope.txme.sh")
+    assert service._cs_changed_at is None
+
+
+def test_cancel_does_not_wait_out_a_hanging_corescope(openhop, monkeypatch):
+    """After a cancel the review stops CoreScope at once (source unreachable, "review
+    cancelled") instead of waiting out the rest of its 20 s wall budget."""
+    release = threading.Event()
+    monkeypatch.setattr(service_mod, "CoreScope", blocking_scope(release))
+
+    async def t(service, fake, rep):
+        await review(service, admin=True, window_s=300)
+        await until(lambda: service.review.get("step") == "samples", "the review reaching samples")
+        cancelled = time.monotonic()
+        assert (await ok(service, "cancel"))["cancelled"] is True
+        r = await wait_review(service, timeout=30)
+        took = time.monotonic() - cancelled
+        assert r["state"] == "cancelled", r
+        assert took < 2.0, took
+        rv = runtime(openhop)["review"]
+        assert rv["sources"]["corescope"] == {"state": "unreachable",
+                                              "detail": "review cancelled", "updated_at": None,
+                                              "instance": "scope.txme.sh"}
+        assert rv["phases"]["history"] == {"state": "skipped", "result": None,
+                                           "reason": "the review was cancelled"}
+        [health] = [e for e in rv["events"] if e["source"] == "corescope"]
+        assert (health["state"], health["reply"]) == ("failed", "review cancelled")
+        assert last_two_mesh(fake) == REVOKED
+    try:
+        with_fake(t, openhop, admin=True, context=CS_ON)
+    finally:
+        release.set()
 
 
 def test_forget_clears_the_corescope_cache(openhop, fixture_scope):
@@ -1628,7 +1782,7 @@ def test_context_status_meshlens(openhop):
         await service.refresh_context_status()
         st = runtime(openhop)["context_status"]
         assert st["meshlens"]["state"] == "not_installed"
-        assert st["corescope"] == {"state": "off", "instance": None}
+        assert st["corescope"] == {"state": "off", "instance": None, "changed_at": None}
         meshlens_file(openhop)
         await service.refresh_context_status()
         assert runtime(openhop)["context_status"]["meshlens"]["state"] == "used"

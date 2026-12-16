@@ -168,7 +168,11 @@ function csStatus(saved) {
   const cs = isObj(S.rt && S.rt.context_status) ? S.rt.context_status : {};
   const st = isObj(cs.corescope) ? cs.corescope : null;
   if (!saved.csOn) return ctxLine('skip', '–', 'Off: Advisor doesn’t contact any outside server.');
-  if (st && st.state === 'configured') return ctxLine('ok', '✓', 'On: reviews ask ' + (instanceOf(st.instance) || 'the saved server') + '.');
+  if (st && st.state === 'configured') {
+    // C8: when the server last changed, so a change nobody here made stands out.
+    const at = toEpoch(st.changed_at);
+    return ctxLine('ok', '✓', 'On: reviews ask ' + (instanceOf(st.instance) || 'the saved server') + '.' + (at ? ' Server set ' + ago(at) + ' (' + when(at) + ').' : ''));
+  }
   if (st && st.state === 'invalid') return ctxLine('bad', '!', CS_ERRORS.invalid_url);
   return ctxLine('skip', '…', 'Turning on…');
 }
@@ -195,7 +199,7 @@ function drawContext() {
   for (const el of [cxEls.ml, cxEls.cs, cxEls.pick, cxEls.url]) el.disabled = CX.saving;
 
   paint(cxEls.mlStatus, [saved.meshlens, S.rt && S.rt.context_status && S.rt.context_status.meshlens, Math.floor(repeaterNow() / 5)], () => mlStatus(saved));
-  paint(cxEls.csStatus, [saved.csOn, S.rt && S.rt.context_status && S.rt.context_status.corescope], () => csStatus(saved));
+  paint(cxEls.csStatus, [saved.csOn, S.rt && S.rt.context_status && S.rt.context_status.corescope, Math.floor(repeaterNow() / 60)], () => csStatus(saved));
 
   // Test asks the service about the SAVED server, so it waits for unsaved changes.
   const savedUrl = saved.pick === CS_OTHER ? checkCsUrl(saved.other).url : 'https://' + saved.pick;

@@ -954,6 +954,8 @@ def test_meshlens_failed_is_one_unknown(state, title):
 @pytest.mark.parametrize("state,detail,title", [
     ("unreachable", "timeout", "CoreScope didn't answer (timed out)"),
     ("unreachable", "not_public", "CoreScope didn't answer (address not allowed)"),
+    ("unreachable", "budget", "CoreScope didn't answer (call budget used up)"),
+    ("unreachable", "review cancelled", "CoreScope didn't answer (review cancelled)"),
     ("unreachable", "weird\ntext", "CoreScope didn't answer"),
     ("unreachable", None, "CoreScope didn't answer"),
     ("invalid", None, "CoreScope's reply could not be used"),
@@ -1289,6 +1291,52 @@ def test_c9_backstop_in_run_rules(monkeypatch):
     assert f["sources"] == ["corescope"] and f["remote"] == "ab"
 
 
+def test_c9_backstop_on_merged_findings(monkeypatch):
+    """A finding that merges the repeater's data with CoreScope's (sources repeater +
+    corescope) is held to C9 whatever its rule id: it can't become a problem or carry another
+    command on the strength of the outside data."""
+    real = rules._RULES["clock"]
+
+    def merged(s):
+        if common.source_data(s, "corescope") is None:
+            return real(s)              # the repeater's own data alone: as the real rule
+        return [common.finding(
+            "clock", "problem", "Clock drifts", "m", evidence=["e"],
+            commands=["clock sync", "set repeat on", "set agc.reset.interval 4"],
+            sources=["repeater", "corescope"], basis="b")]
+    monkeypatch.setitem(rules._RULES, "clock", merged)
+    snap = make_snapshot(context=context(corescope=corescope_ctx()))
+    assert [f["severity"] for f in rules._RULES["clock"]({**snap, "context": None})] == ["fine"]
+    assert all(command_is_allowed(c) for c in merged(snap)[0]["commands"])   # A10 keeps all
+    f = one(snap, "clock")
+    assert f["severity"] == "check" and f["commands"] == ["clock sync"]
+    assert f["sources"] == ["repeater", "corescope"]
+    # meshlens counts as outside data too
+    monkeypatch.setitem(rules._RULES, "agc", lambda s: [common.finding(
+        "agc", "problem", "x", "y", commands=["set agc.reset.interval 4"],
+        sources=["meshlens", "repeater"], basis="b")] if common.source_data(s, "meshlens")
+        else [])
+    f = one(make_snapshot(context=context(meshlens=meshlens_ctx())), "agc")
+    assert f["severity"] == "check" and f["commands"] == []
+
+
+def test_c9_backstop_keeps_what_the_repeater_alone_shows():
+    """The repeater wins: a problem or command its own data gives keeps, even when a rule adds
+    an outside evidence line (noise-floor appends CoreScope's noise history)."""
+    hist = [{"t": _local(d, h), "dbm": v} for d, h, v in _hours(3, lambda d, h: -115.0)]
+    cs = context(corescope=corescope_ctx(noise_history=hist))
+    snap = _noise([-97, -91])
+    snap["context"] = cs
+    f = one(snap, "noise-floor")
+    assert f["sources"] == ["repeater", "corescope"]
+    assert f["severity"] == "problem" and f["title"] == "Very high noise floor that jumps around"
+    snap = _noise([-120, -120], bw=250.0, agc_reset_interval=0)
+    snap["context"] = cs
+    f = one(snap, "noise-floor")
+    assert f["sources"] == ["repeater", "corescope"]
+    assert f["commands"] == ["set agc.reset.interval 4"]
+
+
 _JUNK = [None, True, False, 0, -1, 1, 2, 3, -1e9, 1e308, -1e308, 2 ** 70, float("nan"),
          float("inf"), float("-inf"), "", "used", "off", "stale", "unreachable", "invalid",
          "timeout", "x" * 5000, "7f" * 40, TARGET_PUBKEY, TARGET_PUBKEY[:12], "a1b2c3d4e5f6",
@@ -1353,12 +1401,17 @@ def test_c9_fuzz_outside_data():
         snap = make_snapshot(neighbours=rows if i % 2 else neighbours())
         snap["context"] = _fuzz_context(rng)
         found = run_rules(snap)
+        own = run_rules({**snap, "context": None})
         assert not [f for f in found if f["title"].startswith("Rule ")], i
         for f in found:
             outside = set(f.get("sources") or []) & {"meshlens", "corescope"}
             if f["id"] in CONTEXT_RULES or outside:
-                assert f["severity"] != "problem", (i, f)
-                assert all(C9_COMMANDS.fullmatch(c) for c in f["commands"]), (i, f)
+                mine = [g for g in own if g["id"] == f["id"] and f["id"] not in CONTEXT_RULES
+                        and "repeater" in (f.get("sources") or [])]
+                assert f["severity"] != "problem" or any(
+                    g["severity"] == "problem" for g in mine), (i, f)
+                assert all(C9_COMMANDS.fullmatch(c) or any(c in g["commands"] for g in mine)
+                           for c in f["commands"]), (i, f)
             for text in (f["title"], *f["commands"]):
                 assert "<script>" not in text and "EVIL" not in text and "\n" not in text
             assert all("<script>" not in e and "\n" not in e for e in f["evidence"])

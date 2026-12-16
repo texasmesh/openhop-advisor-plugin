@@ -370,3 +370,19 @@ def test_file_not_modified(plugins):
     before = (p.read_bytes(), p.stat().st_mtime_ns)
     read(plugins)
     assert (p.read_bytes(), p.stat().st_mtime_ns) == before
+
+
+def test_numbers_too_big_for_a_float_are_dropped(plugins):
+    """A JSON integer like 10**400 parses fine but float() overflows: it reads as missing."""
+    d = doc()
+    d["map"]["nodes"][0].update(first_seen=10**400, last_seen=-(10**400))
+    d["map"]["nodes"].append({"pubkey": pk("09"), "type": "Repeater", "name": "n",
+                              "lat": 10**400, "lon": 3})
+    put(plugins, d)
+    st, ctx = read(plugins)
+    assert st["state"] == "used"
+    assert set(ctx["nodes"]) == {TARGET[:12]}
+    assert ctx["target"]["first_seen"] is None and ctx["target"]["last_seen"] is None
+    put(plugins, doc(updated_at=10**400))
+    st, ctx = read(plugins)
+    assert st["state"] in ("invalid", "stale") and ctx is None

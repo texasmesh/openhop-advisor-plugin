@@ -58,7 +58,7 @@ _CS_REASON = {
     "timeout": "timed out", "connect": "no connection", "tls": "secure connection failed",
     "not_public": "address not allowed", "not_corescope": "not a CoreScope server",
     "too_large": "reply too large", "invalid_url": "address not valid",
-    "budget": "out of time",
+    "budget": "call budget used up", "review cancelled": "review cancelled",
 }
 
 

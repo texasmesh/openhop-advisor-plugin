@@ -11,7 +11,8 @@ repeater. The rules that keep this from becoming an SSRF or a hang:
   (http.client never reads proxy variables; no URL opener is used);
 - C4 one 8 s deadline from DNS to the last body byte, 1 MiB, JSON only, no decompression,
   one call in flight process-wide;
-- C6 per-review / hourly / Test budgets and a 10-minute cache, all in memory;
+- C6 per-review / hourly / Test budgets (the hourly ones in one process-wide
+  ``CoreScopeBudget`` the service persists) and a 10-minute cache in memory;
 - C7 the request carries the target key in the path and nothing else about anyone.
 
 The deadline. ``getaddrinfo`` cannot be interrupted, so the blocking call runs in its own
@@ -69,7 +70,15 @@ _DENY_NETS = tuple(ipaddress.ip_network(n) for n in (
     "::/96", "::1/128", "fc00::/7", "fe80::/10", "64:ff9b::/96", "64:ff9b:1::/48",
     # Kubernetes / k3s / Docker pod and service ranges (already inside the above; kept
     # explicit so a later edit of the RFC ranges can't quietly open them).
-    "10.42.0.0/16", "10.43.0.0/16", "10.96.0.0/12", "172.17.0.0/16", "fd00::/8"))
+    "10.42.0.0/16", "10.43.0.0/16", "10.96.0.0/12", "172.17.0.0/16", "fd00::/8",
+    # Deprecated IPv6 site-local (RFC 3879): ipaddress still calls it global.
+    "fec0::/10"))
+
+# Globally routed IPv6 prefixes used *inside* the homelab or cluster (a delegated /56 on the
+# LAN, a routed pod or service range). They pass ``is_global``, so the operator must list
+# them here (CIDR strings, e.g. "2001:db8:1200::/56") to keep CoreScope from being pointed
+# at an internal host. Empty by default.
+LOCAL_GUA_PREFIXES: tuple[str, ...] = ()
 
 # One CoreScope call in flight in the whole process (C4).
 _INFLIGHT = threading.Lock()
@@ -91,6 +100,10 @@ def canonical_instance(url: str) -> str:
     if not isinstance(url, str) or len(url) > 300 or url[:8].lower() != "https://":
         raise bad
     rest = url[8:]
+    # ASCII only: the page sends the A-label (``new URL``), and a Unicode host could hide a
+    # look-alike (Cyrillic о in "scоpe") behind the same picture.
+    if not rest.isascii():
+        raise bad
     if any(c in rest for c in "@?#\\[]%") or any(c.isspace() or ord(c) < 32 for c in rest):
         raise bad
     hostport, slash, path = rest.partition("/")
@@ -102,10 +115,6 @@ def canonical_instance(url: str) -> str:
     host = host.lower()
     if host.endswith("."):
         host = host[:-1]
-    try:
-        host = host.encode("idna").decode("ascii").lower()
-    except (UnicodeError, ValueError):
-        raise bad from None
     labels = host.split(".")
     if (len(host) > 253 or len(labels) < 2 or not all(_LABEL_RE.fullmatch(x) for x in labels)
             or labels[-1].isdigit() or labels[-1].startswith("0x")
@@ -132,8 +141,9 @@ def is_public(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
         inner = [ip.sixtofour] if ip.sixtofour is not None else list(ip.teredo or ())
         if any(not is_public(a) for a in inner):
             return False
+    local = tuple(ipaddress.ip_network(n) for n in LOCAL_GUA_PREFIXES)
     return (ip.is_global and not ip.is_multicast and not ip.is_reserved
-            and not any(ip.version == n.version and ip in n for n in _DENY_NETS))
+            and not any(ip.version == n.version and ip in n for n in _DENY_NETS + local))
 
 
 def path_for(kind: str, key: str | None, *, now: float | None = None) -> str:
@@ -177,10 +187,70 @@ def _parse_float(text: str) -> float:
     return v
 
 
+class CoreScopeBudget:
+    """The C6 hourly budgets: reviews 30, Test 10 (and 1 per 10 s), 40 in all.
+
+    One object for the whole process, owned by the service and handed to every client it
+    makes, so changing the instance or turning CoreScope off and on again never resets them.
+    Stamps are wall-clock seconds so the service can keep them in ``state.json`` across a
+    restart (``stamps()`` / ``stamps=``); one more than an hour away either way (the clock
+    jumped) no longer counts. The per-review count is the review's (``CoreScope``).
+    """
+
+    BUCKETS = ("review", "test")
+
+    def __init__(self, *, clock: Callable[[], float] = time.time,
+                 stamps: Any = None, on_charge: Callable[[], None] | None = None):
+        self._clock = clock
+        self._on_charge = on_charge
+        self._calls: dict[str, list[float]] = {b: [] for b in self.BUCKETS}
+        if isinstance(stamps, dict):
+            for b in self.BUCKETS:
+                raw = stamps.get(b)
+                if isinstance(raw, list):
+                    kept = [_num(t, 0.0, 1e11) for t in raw[-CORESCOPE_GLOBAL_PER_HOUR:]]
+                    self._calls[b] = [t for t in kept if t is not None]
+        self._prune(self._clock())
+
+    def _prune(self, now: float) -> None:
+        for stamps in self._calls.values():
+            stamps[:] = [t for t in stamps if -_HOUR < now - t < _HOUR]
+
+    def left(self, bucket: str, review_calls: int = 0) -> int:
+        """Calls ``bucket`` may still make; ``review_calls`` is the review's own count."""
+        if bucket not in self._calls:
+            raise ValueError("bucket must be 'review' or 'test'")
+        now = self._clock()
+        self._prune(now)
+        mine = self._calls[bucket]
+        left = CORESCOPE_GLOBAL_PER_HOUR - sum(len(s) for s in self._calls.values())
+        if bucket == "review":
+            return max(0, min(left, CORESCOPE_PER_HOUR - len(mine),
+                              CORESCOPE_PER_REVIEW - review_calls))
+        if any(abs(now - t) < CORESCOPE_TEST_MIN_GAP_S for t in mine):
+            return 0
+        return max(0, min(left, CORESCOPE_TEST_PER_HOUR - len(mine)))
+
+    def charge(self, bucket: str, review_calls: int = 0) -> None:
+        """Spend one call, or raise ``CoreScopeError("budget")``."""
+        if self.left(bucket, review_calls) <= 0:
+            raise CoreScopeError("budget")
+        self._calls[bucket].append(self._clock())
+        if self._on_charge is not None:
+            self._on_charge()
+
+    def stamps(self) -> dict[str, list[float]]:
+        """The last hour's stamps per bucket, for persisting."""
+        self._prune(self._clock())
+        return {b: list(s) for b, s in self._calls.items()}
+
+
 class CoreScope:
-    """Client for one CoreScope instance. Keep one per instance: budgets live on the object."""
+    """Client for one CoreScope instance: its cache, and the current review's call count.
+    The hourly budgets are the shared ``budget`` (a private one when none is given)."""
 
     def __init__(self, instance: str, *, clock: Callable[[], float] = time.monotonic,
+                 budget: CoreScopeBudget | None = None,
                  resolver: Callable[..., list] = socket.getaddrinfo,
                  connector: Callable[[int, tuple, float], socket.socket] | None = None,
                  test_cafile: str | None = None):
@@ -189,6 +259,7 @@ class CoreScope:
         self.instance = canonical_instance(
             instance if "://" in instance else "https://" + instance)
         self._clock = clock
+        self.budget = budget if budget is not None else CoreScopeBudget(clock=clock)
         self._resolver = resolver
         self._connector = connector or _default_connector
         self._ctx = ssl.create_default_context(cafile=test_cafile)
@@ -196,7 +267,6 @@ class CoreScope:
         if self._ctx.verify_mode != ssl.CERT_REQUIRED or not self._ctx.check_hostname:
             raise RuntimeError("TLS verification must be on")
         self._cache: dict[tuple[str, str], tuple[float, dict | None]] = {}
-        self._calls: dict[str, list[float]] = {"review": [], "test": []}
         self._review_calls = 0
 
     # --- budgets and cache (C6) -----------------------------------------------------------
@@ -206,25 +276,10 @@ class CoreScope:
         self._review_calls = 0
 
     def budget_left(self, bucket: str) -> int:
-        if bucket not in self._calls:
-            raise ValueError("bucket must be 'review' or 'test'")
-        now = self._clock()
-        for stamps in self._calls.values():
-            stamps[:] = [t for t in stamps if now - t < _HOUR]
-        mine = self._calls[bucket]
-        total = sum(len(s) for s in self._calls.values())
-        left = CORESCOPE_GLOBAL_PER_HOUR - total
-        if bucket == "review":
-            return max(0, min(left, CORESCOPE_PER_HOUR - len(mine),
-                              CORESCOPE_PER_REVIEW - self._review_calls))
-        if mine and now - mine[-1] < CORESCOPE_TEST_MIN_GAP_S:
-            return 0
-        return max(0, min(left, CORESCOPE_TEST_PER_HOUR - len(mine)))
+        return self.budget.left(bucket, self._review_calls)
 
     def _charge(self, bucket: str) -> None:
-        if self.budget_left(bucket) <= 0:
-            raise CoreScopeError("budget")
-        self._calls[bucket].append(self._clock())
+        self.budget.charge(bucket, self._review_calls)
         if bucket == "review":
             self._review_calls += 1
 
@@ -238,7 +293,7 @@ class CoreScope:
         if kind == "stats":
             raise ValueError("stats is fetched by test() only")
         path = path_for(kind, key)
-        if bucket not in self._calls:
+        if bucket not in CoreScopeBudget.BUCKETS:
             raise ValueError("bucket must be 'review' or 'test'")
         now = self._clock()
         hit = self._cache.get((self.instance, path))
@@ -437,7 +492,10 @@ _PREFIX_RE = re.compile(r"[0-9a-fA-F]{12,64}")
 def _num(v: Any, lo: float, hi: float) -> float | None:
     if isinstance(v, bool) or not isinstance(v, (int, float)):
         return None
-    v = float(v)
+    try:
+        v = float(v)
+    except OverflowError:           # an int too big for a float (10**400)
+        return None
     return v if math.isfinite(v) and lo <= v <= hi else None
 
 

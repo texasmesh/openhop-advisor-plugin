@@ -46,7 +46,7 @@ directory). The plugin-manager socket is `<data>/../../../plugin-manager.sock`, 
 |---|---|---|
 | `config.json` | written by the page (openHop's plugin settings API) | openHop's |
 | `runtime.json`, `mailbox.json` | written by the service, atomically | 0600 |
-| `state.json` | `{"schema": 1, "advisor_key", "review_starts", "last_start", "retry_mesh"}`: the companion key from the last session, the A12 limit clocks and the times of the last hour's ledger-retry mesh requests, so all survive a restart | 0600 |
+| `state.json` | `{"schema": 1, "advisor_key", "review_starts", "last_start", "retry_mesh", "corescope_calls": {"review": [t], "test": [t]}, "corescope_instance": {"instance", "changed_at"}}`: the companion key from the last session, the A12 limit clocks, the times of the last hour's ledger-retry mesh requests and CoreScope calls (C6), and the CoreScope instance with when it last changed (C8), so all survive a restart | 0600 |
 | `revoke.json` | the revocation ledger (A2, below) | 0600 |
 | `advisor.db` | review history, SQLite (A14): report, snapshot and (Revision 3) the event log `{events, phases, learned, sources}` of each review | 0600, dir 0700 |
 
@@ -74,7 +74,10 @@ The page owns this file; the service only reads `companion`, `context` (and `_cm
     every use (each review, each Test); an invalid URL while enabled is a problem, the
     review's CoreScope source is `invalid`, and nothing is sent.
   - A review takes these settings when it starts (C8); a change applies to the next one.
-    Changing the instance or turning CoreScope off drops its client, budgets and cache.
+    Changing the instance or turning CoreScope off drops its client and cache, never the
+    budgets: the hourly ones (C6) are shared by every instance and kept in `state.json`
+    (`corescope_calls`, the last hour's stamps), so neither a change, a toggle nor a restart
+    resets them. The per-review count (6) is per review.
 - Bad values fall back to the default with a problem. Unknown keys are kept and ignored.
 
 ## `_cmd` mailbox
@@ -224,7 +227,8 @@ Both also delete the stored events of those reviews and clear the CoreScope cach
                         "start_here", "summary",
                         "previous": {"review_id", "finished_at", "counts"} | null} | null},
   "context_status": {"meshlens": SourceStatus | null,
-                     "corescope": {"state": "off|configured|invalid", "instance": "<A-label>|null"}}
+                     "corescope": {"state": "off|configured|invalid", "instance": "<A-label>|null",
+                                   "changed_at": "<epoch seconds>|null"}}
 }
 ```
 
@@ -261,4 +265,7 @@ Both also delete the stored events of those reviews and clear the CoreScope cach
     that second is written when it ends).
 - `context_status` (the Settings card): Mesh Lens's state, re-read every 60 s and when the
   setting changes, without any target (`off` when turned off); CoreScope `off`,
-  `configured` (with its A-label `instance`) or `invalid`.
+  `configured` (with its A-label `instance`) or `invalid`. `changed_at` (C8): when the
+  service last saw the configured instance change or CoreScope turned on (kept in
+  `state.json` as `corescope_instance`, so a restart keeps it); `null` unless `configured`.
+  The card shows it as "Server set <relative time> (<local date and time>)".
