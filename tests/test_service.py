@@ -83,6 +83,14 @@ async def cmd(service, action, args=None, *, timeout=10.0):
     return service.results[cid]
 
 
+async def until(predicate, what, timeout=15.0):
+    """Poll until predicate() is true; fail (never hang) after ``timeout`` seconds."""
+    deadline = time.monotonic() + timeout
+    while not predicate():
+        assert time.monotonic() < deadline, "timed out waiting for " + what
+        await asyncio.sleep(0.005)
+
+
 async def ok(service, action, args=None):
     result = await cmd(service, action, args)
     assert result["ok"], result
@@ -98,14 +106,15 @@ async def wait_review(service, timeout=15.0):
     return service.review
 
 
-def with_fake(test, openhop, *, clock=None, config=None, **repeater):
+def with_fake(test, openhop, *, clock=None, config=None, context=None, **repeater):
     """Run ``test(service, fake, rep)`` with a fake companion configured in config.json."""
     async def main():
         fake = await FakeCompanion().start()
         fake.timeout_ms = 50
         rep = Repeater(fake, **repeater)
         write_config(openhop, companion={"name": "Advisor", "host": "127.0.0.1",
-                                         "port": fake.port, **(config or {})})
+                                         "port": fake.port, **(config or {})},
+                     **({"context": context} if context is not None else {}))
         service = make(openhop, clock=clock or Clock())
         service.reload_config()
         try:
@@ -360,7 +369,8 @@ def test_full_guest_review(openhop):
         assert saved["report"]["review_id"] == rid
         snap = json.loads(service.store._db.execute(
             "SELECT snapshot_json FROM reviews").fetchone()[0])
-        assert set(snap) == set(contracts.Snapshot.__annotations__)
+        assert set(snap) == set(contracts.Snapshot.__annotations__) | {"settings_missing",
+                                                                       "context"}
         assert snap["role"] == "guest"
     with_fake(t, openhop)
 
@@ -435,8 +445,7 @@ def test_a1_no_reply_to_the_confirming_login_keeps_the_ledger(openhop):
 def test_a1_cancel_still_revokes(openhop):
     async def t(service, fake, rep):
         await review(service, admin=True, window_s=300)
-        while service.review.get("step") != "samples":
-            await asyncio.sleep(0.005)
+        await until(lambda: service.review.get("step") == "samples", "the review reaching samples")
         assert (await ok(service, "cancel"))["cancelled"] is True
         r = await wait_review(service)
         assert r["state"] == "cancelled"
@@ -838,11 +847,12 @@ def test_r2_confirm_waits_after_setperm(openhop, monkeypatch):
     with_fake(t, openhop, admin=True, guest_ok=True)
 
 
-def _misread_review(openhop, monkeypatch, quiet_s):
+def _misread_review(openhop, monkeypatch, quiet_s, **late):
     """An admin review whose status replies all come late (after the client gave up);
     setperm doesn't take. The late reply to the last status lands while the confirming
     login would be pending, and openHop would read it as "logged in, not admin"."""
     monkeypatch.setattr(C, "CONFIRM_QUIET_S", quiet_s)
+    late = late or {"late_status_s": 0.5}
     out = {}
 
     async def t(service, fake, rep):
@@ -851,8 +861,7 @@ def _misread_review(openhop, monkeypatch, quiet_s):
         await wait_review(service, timeout=30)
         assert last_two_mesh(fake) == REVOKED
         out.update(misparsed=rep.misparsed, pending=ledger(openhop))
-    with_fake(t, openhop, admin=True, setperm_works=False, late_status_s=0.5,
-              login_delay_s=0.4)
+    with_fake(t, openhop, admin=True, setperm_works=False, login_delay_s=0.4, **late)
     return out
 
 
@@ -866,7 +875,9 @@ def test_r2_a_late_status_reply_during_the_confirm_does_not_clear(openhop, monke
 def test_r2_the_misread_is_real_without_the_quiet_wait(openhop, monkeypatch):
     """Control for the test above: the fake does reproduce openHop's misread, and without
     CONFIRM_QUIET_S it would clear an entry whose key is still admin."""
-    out = _misread_review(openhop, monkeypatch, quiet_s=0.0)
+    # Event-driven, not timed: the held late reply is delivered once the confirming login
+    # is sent, so this holds however slowly the machine runs.
+    out = _misread_review(openhop, monkeypatch, quiet_s=0.0, hold_status=True)
     assert out["misparsed"] >= 1 and out["pending"] == []
 
 
@@ -901,9 +912,9 @@ def test_r2_prepare_without_admin_still_tracks_and_a_guest_review_clears_it(open
         assert (entry["pubkey"], entry["advisor_key"], entry["status"]) == (T, OWN, "pending")
         await ok(service, "review", {"pubkey": T, "window_s": 60, "role": "guest",
                                      "fw_level": 1})
-        while service.review.get("step") not in ("owner", "telemetry", "neighbours",
-                                                 "status", "samples", "analyse", None):
-            await asyncio.sleep(0.005)
+        await until(lambda: service.review.get("step") in (
+            "owner", "telemetry", "neighbours", "status", "samples", "analyse", None),
+            "the review reaching a step")
         r = await wait_review(service)
         assert r["state"] == "done" and ledger(openhop) == []
         assert fc.SEND_TXT not in mesh_kinds(fake)          # cleared by the start login
@@ -1166,3 +1177,666 @@ def test_r2_shutdown_during_the_quiet_wait_keeps_the_entry(openhop, monkeypatch)
         [entry] = ledger(openhop)
         assert entry["last_error"] == service_mod.DEFERRED_ERROR
     with_fake(t, openhop, admin=True)
+
+
+# --------------------------------------------------------------------------------------
+# Revision 3: the live review, context sources (Mesh Lens, CoreScope), C5, C12
+# --------------------------------------------------------------------------------------
+
+import socket  # noqa: E402
+import threading  # noqa: E402
+from pathlib import Path  # noqa: E402
+
+from advisor.corescope import CoreScope, CoreScopeError  # noqa: E402
+
+CS_FIXTURES = Path(__file__).parent / "fixtures" / "corescope"
+CS_URL = "https://scope.txme.sh"
+CS_ON = {"meshlens": True, "corescope": {"enabled": True, "url": CS_URL}}
+OTHER_SAME_BYTE = T[:2] + "77" * 31
+HEX64_RUN = re.compile(r"[0-9a-fA-F]{64}")
+
+
+class FixtureScope(CoreScope):
+    """CoreScope answering from the recorded fixtures, with the real budgets and cache."""
+    calls: list = []
+    missing: set = set()            # kinds answered with a 404
+
+    async def fetch(self, kind, key, *, bucket):
+        self._charge(bucket)
+        FixtureScope.calls.append(kind)
+        await asyncio.sleep(0.01)
+        if kind in FixtureScope.missing:
+            return None
+        return json.loads((CS_FIXTURES / (kind + ".json")).read_text())
+
+    async def test(self):
+        self._charge("test")
+        return {"ok": True, "nodes": 1234}
+
+
+@pytest.fixture
+def fixture_scope(monkeypatch):
+    FixtureScope.calls = []
+    FixtureScope.missing = set()
+    monkeypatch.setattr(service_mod, "CoreScope", FixtureScope)
+    return FixtureScope
+
+
+def meshlens_file(openhop, **over):
+    doc = {
+        "version": "1.0.0", "updated_at": time.time() - 5,
+        "collisions": {"1": [{"prefix": T[:2], "nodes": [
+            {"pubkey": T, "name": "Hilltop", "active": True},
+            {"pubkey": OTHER_SAME_BYTE, "name": "Hill Two", "active": True}]}],
+            "2": [], "3": []},
+        "map": {"nodes": [
+            {"pubkey": T, "name": "Hilltop", "type": "Repeater", "lat": 30.5, "lon": -97.7,
+             "last_seen": time.time() - 100, "first_seen": time.time() - 9e5,
+             "advert_count": 40},
+            {"pubkey": OTHER_SAME_BYTE, "name": "Hill Two", "type": "Repeater", "lat": 30.6,
+             "lon": -97.6, "last_seen": time.time() - 100, "first_seen": time.time() - 9e5,
+             "advert_count": 12}]},
+    }
+    doc.update(over)
+    path = openhop.data.parent.parent / "meshlens" / "data" / "runtime.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(doc))
+    return path
+
+
+def check_event_log(j):
+    """The stored / published event log keeps the contract (Revision 3, C9, C11)."""
+    assert list(j["phases"]) == list(contracts.PHASES)
+    assert len(j["events"]) <= contracts.MAX_EVENTS
+    for e in j["events"]:
+        assert e["phase"] in contracts.PHASES and e["source"] in contracts.SOURCES
+        assert e["state"] in contracts.EVENT_STATES
+        assert e["topic"] is None or e["topic"] in contracts.TOPICS
+        assert e["title"] and len(e["title"]) <= contracts.EVENT_TITLE_MAX
+        assert e["why"] is None or len(e["why"]) <= contracts.EVENT_WHY_MAX
+        for k in ("request", "reply", "takeaway", "remote", "instance"):
+            assert e[k] is None or len(e[k]) <= contracts.EVENT_TEXT_MAX
+        assert (e["instance"] == "scope.txme.sh") == (e["source"] == "corescope")
+        blob = json.dumps(e)
+        assert not HEX64_RUN.search(blob), blob
+        assert '"lat"' not in blob and '"lon"' not in blob
+        for remote in ("Hilltop", "Hill Two", "North Obs", "ops@example"):
+            assert remote not in e["title"] + (e["takeaway"] or "") + (e["why"] or "")
+    for topic, items in j["learned"].items():
+        assert topic in contracts.TOPICS and len(items) <= contracts.LEARNED_PER_TOPIC_MAX
+        for i in items:
+            assert set(i["sources"]) <= set(contracts.SOURCES)
+            for remote in ("Hilltop", "Hill Two", "North Obs"):
+                assert remote not in i["text"]
+
+
+def event_lines(j):
+    return ["%-10s %-28s %-9s %s" % (e["phase"], e["step"], e["source"], e["state"])
+            for e in j["events"]]
+
+
+def test_full_admin_review_with_meshlens_and_corescope(openhop, fixture_scope, capsys):
+    meshlens_file(openhop)
+    seen = {}
+
+    async def t(service, fake, rep):
+        orig = service.write_runtime
+
+        def spy():
+            orig()
+            rv = runtime(openhop)["review"]
+            if rv["state"] == "running" and "running" not in seen:
+                seen["running"] = rv
+        service.write_runtime = spy
+        rid = await review(service, admin=True)
+        r = await wait_review(service)
+        assert r["state"] == "done" and last_two_mesh(fake) == REVOKED
+        rt = runtime(openhop)["review"]
+        # what the page draws from, while running and after
+        live = seen["running"]
+        assert {"events", "phases", "learned", "sources", "mesh_requests", "window_s",
+                "started_at", "role"} <= set(live)
+        assert live["window_s"] == 60 and live["started_at"] == NOW
+        assert live["role"] in ("admin", "guest")
+        assert rt["role"] == "admin" and rt["mesh_requests"] == len(fake.mesh_frames())
+        check_event_log(rt)
+        assert [rt["phases"][p]["state"] for p in contracts.PHASES] == ["done"] * 7
+        assert rt["phases"]["cleanup"]["result"] == "access removed and confirmed"
+        assert rt["sources"]["meshlens"]["state"] == "used"
+        cs = rt["sources"]["corescope"]
+        assert (cs["state"], cs["instance"], cs["detail"]) == ("used", "scope.txme.sh",
+                                                               "6 answers")
+        by_source = {}
+        for e in rt["events"]:
+            by_source.setdefault(e["source"], []).append(e)
+        # in priority order until the per-review budget (6) says no
+        assert [e["step"] for e in by_source["corescope"]] == [
+            "corescope." + k for k in contracts.CORESCOPE_REVIEW_ORDER[:7]]
+        assert [e["state"] for e in by_source["corescope"]] == ["answered"] * 6 + ["skipped"]
+        assert fixture_scope.calls == list(contracts.CORESCOPE_REVIEW_ORDER[:6])
+        health = by_source["corescope"][0]
+        assert health["request"] == "GET /api/nodes/a0a1a2…/health"
+        assert [e["step"] for e in by_source["meshlens"]] == ["meshlens"]
+        assert by_source["meshlens"][0]["state"] == "answered"
+        steps = [e["step"] for e in rt["events"] if e["phase"] == "cleanup"]
+        assert steps == ["setperm", "confirm"]
+        assert {i["text"] for i in rt["learned"]["path_ids"]} == {
+            "1 other repeater shares its first 1 byte (1 active)"}
+        assert by_source["meshlens"][0]["takeaway"] == (
+            "It has its position; 1 other repeater shares its first byte")
+        assert all(not i["provisional"] for items in rt["learned"].values() for i in items)
+        # the snapshot carries the context, and the report and its events are stored
+        snap = json.loads(service.store._db.execute(
+            "SELECT snapshot_json FROM reviews").fetchone()[0])
+        ctx = snap["context"]
+        assert ctx["sources"]["meshlens"]["state"] == "used"
+        assert ctx["meshlens"]["collisions"]["1"][0]["pubkey"] == OTHER_SAME_BYTE
+        assert ctx["corescope"]["instance"] == "scope.txme.sh"
+        assert ctx["corescope"]["observers"]
+        saved = (await ok(service, "report", {"review_id": rid}))["report"]
+        assert saved["events"]["events"] == rt["events"]
+        assert saved["sources"]["corescope"]["state"] == "used"
+        assert set(saved["events"]) == {"events", "phases", "learned", "sources"}
+        with capsys.disabled():
+            print("\n" + "\n".join(event_lines(rt)))
+    with_fake(t, openhop, admin=True, context=CS_ON)
+
+
+def test_guest_review_without_context_skips_history_and_cleanup(openhop):
+    async def t(service, fake, rep):
+        await review(service)
+        await wait_review(service)
+        rt = runtime(openhop)["review"]
+        check_event_log(rt)
+        assert rt["phases"]["history"] == {"state": "skipped", "result": None,
+                                           "reason": "CoreScope is off"}
+        assert rt["phases"]["settings"]["reason"] == "guest login: settings need admin"
+        assert rt["phases"]["cleanup"]["state"] == "skipped"
+        assert rt["sources"]["meshlens"]["state"] == "not_installed"
+        assert rt["sources"]["corescope"]["state"] == "off"
+        assert rt["role"] == "guest"
+    with_fake(t, openhop)
+
+
+def test_meshlens_off_is_not_read(openhop):
+    meshlens_file(openhop)
+
+    async def t(service, fake, rep):
+        await review(service)
+        await wait_review(service)
+        rt = runtime(openhop)["review"]
+        assert rt["sources"]["meshlens"]["state"] == "off"
+        assert not [e for e in rt["events"] if e["source"] == "meshlens"]
+        snap = json.loads(service.store._db.execute(
+            "SELECT snapshot_json FROM reviews").fetchone()[0])
+        assert snap["context"]["meshlens"] is None
+    with_fake(t, openhop, context={"meshlens": False})
+
+
+def test_corescope_404_is_not_found(openhop, fixture_scope):
+    fixture_scope.missing = set(contracts.CORESCOPE_REVIEW_ORDER)
+
+    async def t(service, fake, rep):
+        await review(service)
+        await wait_review(service)
+        rt = runtime(openhop)["review"]
+        assert rt["sources"]["corescope"]["state"] == "not_found"
+        assert fixture_scope.calls == ["health"]
+        assert rt["phases"]["history"]["state"] == "skipped"
+        assert rt["phases"]["history"]["reason"] == "CoreScope doesn't know this repeater"
+        snap = json.loads(service.store._db.execute(
+            "SELECT snapshot_json FROM reviews").fetchone()[0])
+        assert snap["context"]["corescope"] is None
+    with_fake(t, openhop, context=CS_ON)
+
+
+def test_invalid_corescope_url_is_a_problem_and_an_invalid_source(openhop, fixture_scope):
+    async def t(service, fake, rep):
+        assert [p for p in service.problems if p.startswith("context.corescope.url")]
+        assert runtime(openhop)["context_status"]["corescope"] == {
+            "state": "invalid", "instance": None, "changed_at": None}
+        await review(service)
+        await wait_review(service)
+        rt = runtime(openhop)["review"]
+        assert rt["sources"]["corescope"]["state"] == "invalid"
+        assert fixture_scope.calls == []
+    with_fake(t, openhop, context={"corescope": {"enabled": True,
+                                                 "url": "https://127.0.0.1"}})
+
+
+def blocking_scope(release: threading.Event):
+    """A real CoreScope whose connect never completes (until ``release``)."""
+    def resolver(host, port, type=0):
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("1.1.1.1", 443))]
+
+    def connector(family, sockaddr, timeout):
+        release.wait(timeout)
+        raise TimeoutError()
+
+    class Hanging(CoreScope):
+        def __init__(self, instance, **kw):
+            super().__init__(instance, resolver=resolver, connector=connector, **kw)
+    return Hanging
+
+
+def _time_to_setperm(openhop, monkeypatch, *, hang, clock):
+    out = {}
+
+    async def t(service, fake, rep):
+        started = time.monotonic()
+        await review(service, admin=True)
+        await wait_review(service, timeout=30)
+        setperm = next(at for p, at in zip(fake.received, fake.received_at)
+                       if p[0] == fc.SEND_TXT and p[13:].startswith(b"setperm"))
+        out.update(setperm=setperm - started, total=time.monotonic() - started,
+                   review=runtime(openhop)["review"])
+    with_fake(t, openhop, admin=True, clock=clock, context=CS_ON if hang else None)
+    return out
+
+
+def test_c5_a_hanging_corescope_never_delays_the_self_revoke(openhop, monkeypatch, capsys):
+    monkeypatch.setattr(contracts, "CORESCOPE_REVIEW_BUDGET_S", 2.0)
+    release = threading.Event()
+    monkeypatch.setattr(service_mod, "CoreScope", blocking_scope(release))
+    try:
+        off = _time_to_setperm(openhop, monkeypatch, hang=False, clock=Clock())
+        (openhop.data / C.STATE_FILE).unlink()      # the 10-minute limit, for the 2nd run
+        hung = _time_to_setperm(openhop, monkeypatch, hang=True, clock=Clock(NOW + 3600))
+    finally:
+        release.set()
+    with capsys.disabled():
+        print("\nC5: time to setperm: CoreScope off %.3f s, hanging %.3f s; review %.2f s"
+              % (off["setperm"], hung["setperm"], hung["total"]))
+    assert abs(hung["setperm"] - off["setperm"]) < 1.0
+    rv = hung["review"]
+    assert rv["state"] == "done"
+    assert rv["sources"]["corescope"]["state"] == "unreachable"
+    assert rv["sources"]["corescope"]["detail"] == "timeout"
+    assert rv["phases"]["history"]["state"] == "skipped"
+    assert rv["phases"]["cleanup"]["state"] == "done"
+    [health] = [e for e in rv["events"] if e["source"] == "corescope"]
+    assert (health["step"], health["state"], health["reply"]) == (
+        "corescope.health", "failed", "timeout")
+    assert hung["total"] < 2.0 + 3.0           # bounded by the wall budget, not by the hang
+
+
+def test_c12_ok_after_this_sessions_login_clears_without_a_check(openhop):
+    async def t(service, fake, rep):
+        await review(service, admin=True)
+        r = await wait_review(service)
+        assert r["state"] == "done"
+        kinds = mesh_kinds(fake)
+        assert kinds[-1] == fc.SEND_TXT and kinds.count(fc.LOGIN) == 1   # no confirm login
+        assert ledger(openhop) == []
+        rt = runtime(openhop)["review"]
+        assert rt["phases"]["cleanup"]["result"] == "access removed: the repeater said OK"
+        [ev] = [e for e in rt["events"] if e["phase"] == "cleanup"]
+        assert (ev["request"], ev["reply"]) == ("setperm 101112… 0", "OK")
+    with_fake(t, openhop, admin=True, reply_ts=1_797_000_000)
+
+
+def test_c12_ok_older_than_the_login_is_not_proof(openhop):
+    async def t(service, fake, rep):
+        await review(service, admin=True)
+        await wait_review(service)
+        assert last_two_mesh(fake) == REVOKED          # the blank-login check ran
+        assert ledger(openhop) == []                   # and it cleared
+    with_fake(t, openhop, admin=True, reply_ts=1_796_999_999)
+
+
+def test_c12_ok_not_exactly_ok_is_not_proof(openhop):
+    async def t(service, fake, rep):
+        orig = rep._answer
+
+        def answer(p):
+            if p[0] == fc.SEND_TXT and p[13:].startswith(b"setperm"):
+                rep.admin = False
+                tag = fake.take_tag()
+                fake.inbox.append(fc.msg_v3("OK ", pk=rep.key, ts=1_797_000_000))
+                return [fc.sent(tag, fake.timeout_ms), fc.MSG_WAITING]
+            return orig(p)
+        fake.script[fc.SEND_TXT] = answer
+        await review(service, admin=True)
+        await wait_review(service)
+        assert last_two_mesh(fake)[-1] == (fc.LOGIN, 33)
+    with_fake(t, openhop, admin=True)
+
+
+def test_c12_a_reply_for_another_key_is_not_proof(openhop):
+    async def t(service, fake, rep):
+        comp = AdvisorCompanion("127.0.0.1", fake.port, request_budget=10,
+                                reply_timeout_s=0.2)
+        try:
+            await comp.open()
+            await comp.ensure_contact(T, "Hilltop")
+            await comp.login_blank(T)
+            assert await service._setperm(comp, T, "77" * 32, None) is False
+            assert await service._setperm(comp, T, OWN, None) is True
+            assert await service._setperm(comp, T, None, None) is False
+        finally:
+            await comp.close()
+    with_fake(t, openhop, admin=True, reply_ts=1_797_000_000)
+
+
+def test_c12_no_session_login_means_no_proof(openhop):
+    async def t(service, fake, rep):
+        comp = AdvisorCompanion("127.0.0.1", fake.port, request_budget=10,
+                                reply_timeout_s=0.2)
+        try:
+            await comp.open()
+            await comp.ensure_contact(T, "Hilltop")
+            assert await service._setperm(comp, T, OWN, None) is False
+        finally:
+            await comp.close()
+    with_fake(t, openhop, admin=True, reply_ts=1_797_000_000)
+
+
+def test_fix6_setperm_without_a_reply_is_resent_once_then_checked(openhop):
+    async def t(service, fake, rep):
+        rep.silent.add("cli:setperm %s 0" % OWN)
+        orig = rep._answer
+
+        def answer(p):          # setperm takes effect; only its reply is lost
+            if p[0] == fc.SEND_TXT and p[13:].startswith(b"setperm"):
+                rep.admin = False
+            return orig(p)
+        fake.script[fc.SEND_TXT] = answer
+        await review(service, admin=True)
+        await wait_review(service)
+        assert rep.cli_seen[-2:] == ["setperm %s 0" % OWN] * 2
+        assert mesh_kinds(fake)[-1] == fc.LOGIN
+        assert ledger(openhop) == []            # setperm worked; the check confirmed it
+        rt = runtime(openhop)["review"]
+        cleanup = [(e["step"], e["state"]) for e in rt["events"] if e["phase"] == "cleanup"]
+        assert cleanup == [("setperm", "no_answer"), ("setperm", "no_answer"),
+                           ("confirm", "answered")]
+        assert len(fake.mesh_frames()) <= contracts.MAX_MESH_REQUESTS_PER_REVIEW
+    with_fake(t, openhop, admin=True)
+
+
+def test_corescope_test_command(openhop, fixture_scope):
+    async def t(service, fake, rep):
+        assert await ok(service, "corescope_test") == {"ok": True, "instance": "scope.txme.sh",
+                                                       "nodes": 1234}
+        # the Test bucket: one per 10 s
+        assert await ok(service, "corescope_test") == {"ok": False, "error": "budget"}
+        result = await cmd(service, "corescope_test", {"x": 1})
+        assert result == {"ok": False, "error": "unknown args: x"}
+    with_fake(t, openhop, context=CS_ON)
+
+
+def test_corescope_test_refused_when_off(openhop, fixture_scope):
+    async def t(service, fake, rep):
+        result = await cmd(service, "corescope_test")
+        assert result["ok"] is False and "CoreScope is off" in result["error"]
+    with_fake(t, openhop)
+
+
+def test_corescope_test_reports_a_category(openhop, monkeypatch):
+    class Failing(CoreScope):
+        async def test(self):
+            raise CoreScopeError("tls")
+    monkeypatch.setattr(service_mod, "CoreScope", Failing)
+
+    async def t(service, fake, rep):
+        assert await ok(service, "corescope_test") == {"ok": False, "error": "tls"}
+    with_fake(t, openhop, context=CS_ON)
+
+
+def test_corescope_client_is_kept_per_instance_and_dropped_when_off(openhop, fixture_scope):
+    async def t(service, fake, rep):
+        await ok(service, "corescope_test")
+        first = service._corescope
+        assert first is not None and first.budget_left("test") == 0
+        first._cache[("scope.txme.sh", "/x")] = (0.0, {})
+        service.reload_config()
+        assert service._corescope is first                  # same instance: kept
+        write_config(openhop, companion={"name": "Advisor", "host": "127.0.0.1",
+                                         "port": fake.port},
+                     context={"corescope": {"enabled": True,
+                                            "url": "https://analyzer.meshtexas.org"}})
+        service.reload_config()
+        assert service._corescope is None and first._cache == {}
+        assert runtime(openhop)["context_status"]["corescope"] == {
+            "state": "configured", "instance": "analyzer.meshtexas.org", "changed_at": NOW}
+        await ok(service, "corescope_test")
+        second = service._corescope
+        second._cache[("analyzer.meshtexas.org", "/x")] = (0.0, {})
+        write_config(openhop, companion={"name": "Advisor", "host": "127.0.0.1",
+                                         "port": fake.port}, context={"meshlens": True})
+        service.reload_config()
+        assert service._corescope is None and second._cache == {}
+        assert runtime(openhop)["context_status"]["corescope"] == {
+            "state": "off", "instance": None, "changed_at": None}
+    with_fake(t, openhop, context=CS_ON)
+
+
+def _set_instance(openhop, fake, url, enabled=True):
+    write_config(openhop, companion={"name": "Advisor", "host": "127.0.0.1", "port": fake.port},
+                 context={"corescope": {"enabled": enabled, "url": url}})
+
+
+def test_corescope_budget_survives_instance_changes_and_toggles(openhop, fixture_scope):
+    """C6: switching the instance A -> B -> A, or off and on, between Tests never resets the
+    hourly budget: the 11th Test in the hour is `budget`."""
+    clock = Clock()
+    urls = [CS_URL, "https://analyzer.meshtexas.org"]
+
+    async def t(service, fake, rep):
+        for i in range(10):
+            _set_instance(openhop, fake, urls[i % 2])
+            service.reload_config()
+            if i == 4:                                  # and once off and on again
+                _set_instance(openhop, fake, urls[0], enabled=False)
+                service.reload_config()
+                assert service._corescope is None
+                _set_instance(openhop, fake, urls[i % 2])
+                service.reload_config()
+            assert (await ok(service, "corescope_test"))["ok"] is True, i
+            assert service._corescope.budget is service._cs_budget
+            clock.now += 10
+        _set_instance(openhop, fake, urls[0])
+        service.reload_config()
+        assert await ok(service, "corescope_test") == {"ok": False, "error": "budget"}
+        clock.now += 3600
+        assert (await ok(service, "corescope_test"))["ok"] is True
+    with_fake(t, openhop, clock=clock, context=CS_ON)
+
+
+def test_corescope_budget_survives_a_restart(openhop, fixture_scope):
+    clock = Clock()
+
+    async def t(service, fake, rep):
+        for _ in range(10):
+            assert (await ok(service, "corescope_test"))["ok"] is True
+            clock.now += 10
+    with_fake(t, openhop, clock=clock, context=CS_ON)
+    saved = json.loads((openhop.data / C.STATE_FILE).read_text())
+    assert saved["corescope_calls"] == {"review": [],
+                                        "test": [NOW + 10 * i for i in range(10)]}
+
+    async def again(service, fake, rep):            # a new Service on the same data dir
+        assert await ok(service, "corescope_test") == {"ok": False, "error": "budget"}
+        clock.now += 3600
+        assert (await ok(service, "corescope_test"))["ok"] is True
+        assert json.loads((openhop.data / C.STATE_FILE).read_text())["corescope_calls"] == {
+            "review": [], "test": [clock.now]}
+    with_fake(again, openhop, clock=clock, context=CS_ON)
+
+
+def test_corescope_review_calls_count_against_the_shared_budget(openhop, fixture_scope):
+    async def t(service, fake, rep):
+        await review(service, admin=True)
+        assert (await wait_review(service))["state"] == "done"
+        saved = json.loads((openhop.data / C.STATE_FILE).read_text())
+        assert len(saved["corescope_calls"]["review"]) == len(fixture_scope.calls) == 6
+        assert service._cs_budget.left("review") == 6           # a new review: 24 left
+        assert service._cs_budget.left("review", 6) == 0
+    with_fake(t, openhop, admin=True, context=CS_ON)
+
+
+def test_corescope_instance_changed_at(openhop, fixture_scope):
+    """C8: when the instance changes or CoreScope is turned on, the time is recorded, kept in
+    state.json and published for the Settings card; an unchanged config leaves it alone."""
+    clock = Clock()
+
+    def published():
+        return runtime(openhop)["context_status"]["corescope"]
+
+    def saved():
+        return json.loads((openhop.data / C.STATE_FILE).read_text())["corescope_instance"]
+
+    async def t(service, fake, rep):
+        assert published() == {"state": "configured", "instance": "scope.txme.sh",
+                               "changed_at": NOW}
+        assert saved() == {"instance": "scope.txme.sh", "changed_at": NOW}
+        clock.now += 100
+        service._raw_config = None                      # re-read the same config: no change
+        service.reload_config()
+        assert published()["changed_at"] == NOW
+        _set_instance(openhop, fake, "https://analyzer.meshtexas.org")
+        service.reload_config()
+        assert published() == {"state": "configured", "instance": "analyzer.meshtexas.org",
+                               "changed_at": NOW + 100}
+        clock.now += 100
+        _set_instance(openhop, fake, "https://analyzer.meshtexas.org", enabled=False)
+        service.reload_config()
+        assert published() == {"state": "off", "instance": None, "changed_at": None}
+        assert saved() == {"instance": None, "changed_at": NOW + 200}
+        clock.now += 100
+        _set_instance(openhop, fake, "https://analyzer.meshtexas.org")    # on again
+        service.reload_config()
+        assert published()["changed_at"] == NOW + 300
+        clock.now += 100
+        _set_instance(openhop, fake, "https://127.0.0.1")                 # invalid: not set
+        service.reload_config()
+        assert published() == {"state": "invalid", "instance": None, "changed_at": None}
+        _set_instance(openhop, fake, "https://Analyzer.meshtexas.org/")   # same A-label
+        service.reload_config()
+        assert published()["changed_at"] == NOW + 400
+    with_fake(t, openhop, clock=clock, context=CS_ON)
+
+    async def restarted(service, fake, rep):            # kept across a restart
+        clock.now += 1000
+        _set_instance(openhop, fake, "https://analyzer.meshtexas.org")
+        service.reload_config()
+        assert published()["changed_at"] == NOW + 400
+    with_fake(restarted, openhop, clock=clock,
+              context={"corescope": {"enabled": True, "url": "https://analyzer.meshtexas.org"}})
+
+
+@pytest.mark.parametrize("bad", [
+    {"instance": "127.0.0.1", "changed_at": NOW}, {"instance": 7, "changed_at": NOW},
+    {"instance": "scope.txme.sh", "changed_at": 10**400}, "x", None])
+def test_corescope_instance_state_is_vetted(openhop, bad):
+    (openhop.data / C.STATE_FILE).write_text(json.dumps({"corescope_instance": bad}))
+    service = make(openhop)
+    assert service._cs_instance in (None, "scope.txme.sh")
+    assert service._cs_changed_at is None
+
+
+def test_cancel_does_not_wait_out_a_hanging_corescope(openhop, monkeypatch):
+    """After a cancel the review stops CoreScope at once (source unreachable, "review
+    cancelled") instead of waiting out the rest of its 20 s wall budget."""
+    release = threading.Event()
+    monkeypatch.setattr(service_mod, "CoreScope", blocking_scope(release))
+
+    async def t(service, fake, rep):
+        await review(service, admin=True, window_s=300)
+        await until(lambda: service.review.get("step") == "samples", "the review reaching samples")
+        cancelled = time.monotonic()
+        assert (await ok(service, "cancel"))["cancelled"] is True
+        r = await wait_review(service, timeout=30)
+        took = time.monotonic() - cancelled
+        assert r["state"] == "cancelled", r
+        assert took < 2.0, took
+        rv = runtime(openhop)["review"]
+        assert rv["sources"]["corescope"] == {"state": "unreachable",
+                                              "detail": "review cancelled", "updated_at": None,
+                                              "instance": "scope.txme.sh"}
+        assert rv["phases"]["history"] == {"state": "skipped", "result": None,
+                                           "reason": "the review was cancelled"}
+        [health] = [e for e in rv["events"] if e["source"] == "corescope"]
+        assert (health["state"], health["reply"]) == ("failed", "review cancelled")
+        assert last_two_mesh(fake) == REVOKED
+    try:
+        with_fake(t, openhop, admin=True, context=CS_ON)
+    finally:
+        release.set()
+
+
+def test_forget_clears_the_corescope_cache(openhop, fixture_scope):
+    async def t(service, fake, rep):
+        await ok(service, "corescope_test")
+        service._corescope._cache[("scope.txme.sh", "/x")] = (0.0, {})
+        await ok(service, "forget", {"pubkey": T})
+        assert service._corescope._cache == {}
+        service._corescope._cache[("scope.txme.sh", "/x")] = (0.0, {})
+        await ok(service, "forget_all")
+        assert service._corescope._cache == {}
+    with_fake(t, openhop, context=CS_ON)
+
+
+def test_context_status_meshlens(openhop):
+    async def t(service, fake, rep):
+        await service.refresh_context_status()
+        st = runtime(openhop)["context_status"]
+        assert st["meshlens"]["state"] == "not_installed"
+        assert st["corescope"] == {"state": "off", "instance": None, "changed_at": None}
+        meshlens_file(openhop)
+        await service.refresh_context_status()
+        assert runtime(openhop)["context_status"]["meshlens"]["state"] == "used"
+        meshlens_file(openhop, updated_at=time.time() - 7200)
+        await service.refresh_context_status()
+        assert runtime(openhop)["context_status"]["meshlens"]["state"] == "stale"
+        write_config(openhop, companion={"name": "Advisor", "host": "127.0.0.1",
+                                         "port": fake.port}, context={"meshlens": False})
+        service.reload_config()
+        await service.drain()
+        assert runtime(openhop)["context_status"]["meshlens"]["state"] == "off"
+    with_fake(t, openhop)
+
+
+@pytest.mark.parametrize("context, problem", [
+    ([], "context must be"),
+    ({"meshlens": "yes"}, "context.meshlens"),
+    ({"corescope": []}, "context.corescope must be"),
+    ({"corescope": {"enabled": "on"}}, "context.corescope.enabled"),
+    ({"corescope": {"enabled": True, "url": 7}}, "context.corescope.url"),
+    ({"corescope": {"enabled": True, "url": "http://scope.txme.sh"}}, "context.corescope.url"),
+])
+def test_bad_context_values_fall_back_with_a_problem(openhop, context, problem):
+    write_config(openhop, context=context)
+    service = make(openhop)
+    service.reload_config()
+    assert [p for p in service.problems if p.startswith(problem)]
+    assert runtime(openhop)["context_status"]["corescope"]["state"] in ("off", "invalid")
+
+
+def test_review_runtime_writes_are_throttled(openhop, monkeypatch):
+    async def t():
+        service = make(openhop)
+        writes = []
+        monkeypatch.setattr(service, "write_runtime", lambda: writes.append(time.monotonic()))
+        service._last_progress_write = 0.0
+        for _ in range(50):
+            service._publish()
+        assert len(writes) == 1                 # the first at once, the rest held back
+        await asyncio.sleep(C.REVIEW_WRITE_MIN_S + 0.2)
+        assert len(writes) == 2                 # one more, when the second is up
+        assert writes[1] - writes[0] >= C.REVIEW_WRITE_MIN_S - 0.01
+    asyncio.run(t())
+
+
+def test_stored_snapshot_keeps_only_the_mesh_lens_nodes_rules_use():
+    from advisor.service import _stored_snapshot
+    nb = {"total": 1, "rows": [{"prefix": "aaaaaaaaaaaa", "heard_secs_ago": 5, "snr_db": 3.0}]}
+    nodes = {("%012x" % i): {"name": str(i)} for i in range(2000)}
+    nodes["aaaaaaaaaaaa"] = {"name": "neighbour"}
+    nodes["bbbbbbbbbbbb"] = {"name": "collider"}
+    ml = {"target": None, "nodes": nodes,
+          "collisions": {"1": [{"pubkey": "bb" * 32, "name": "c", "active": True}]}}
+    snap = {"neighbours": nb, "context": {"sources": {}, "meshlens": ml, "corescope": None}}
+    kept = _stored_snapshot(snap)["context"]["meshlens"]["nodes"]
+    assert set(kept) == {"aaaaaaaaaaaa", "bbbbbbbbbbbb"}
+    assert len(snap["context"]["meshlens"]["nodes"]) == 2002      # the live snapshot is untouched

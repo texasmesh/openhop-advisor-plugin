@@ -1,5 +1,5 @@
 'use strict';
-/* Advisor page, part 6: the History tab. Repeaters come from the names Advisor remembers
+/* Advisor page, part 8: the History tab. Repeaters come from the names Advisor remembers
  * (runtime pins); their saved reviews from `_cmd history`, one report from `_cmd report`,
  * drawn by the same renderer as the Review tab. Forget and Forget all delete saved data (A14). */
 

@@ -11,7 +11,7 @@ import math
 from ..contracts import Finding, Snapshot
 from .common import (
     as_bool, band_limit, finding, fmt_num, fmt_version, fw_before, fw_version, is_admin,
-    radio_tuple, setting, settings_read,
+    radio_tuple, setting, setting_lost, settings_read,
 )
 
 # Firmware defaults (MyMesh.cpp:1027-1047).
@@ -31,6 +31,11 @@ def _unknown(rule_id: str, key: str) -> list[Finding]:
     return [finding(rule_id, "unknown", f"Could not read {key}",
                     f"The repeater did not answer `get {key}`, so this was not checked.",
                     basis="no reply")]
+
+
+def _read(s: Snapshot, key: str) -> object:
+    """A setting's value, or None when its read was attempted and lost (fix 3)."""
+    return None if setting_lost(s, key) else setting(s, key)
 
 
 def _supported(s: Snapshot, since: tuple[int, int, int]) -> bool:
@@ -59,7 +64,7 @@ def permissions(s: Snapshot) -> list[Finding]:
 def repeat(s: Snapshot) -> list[Finding]:
     if not settings_read(s):
         return []
-    value = as_bool(setting(s, "repeat"))
+    value = as_bool(_read(s, "repeat"))
     if value is None:
         return _unknown("repeat", "repeat")
     if value is False:
@@ -75,7 +80,7 @@ def repeat(s: Snapshot) -> list[Finding]:
 def radio_saved(s: Snapshot) -> list[Finding]:
     if not settings_read(s):
         return []
-    saved = radio_tuple(setting(s, "radio"))
+    saved = radio_tuple(_read(s, "radio"))
     if saved is None:
         return _unknown("radio-saved", "radio")
     ours = radio_tuple(s.get("ours"))
@@ -106,7 +111,7 @@ def radio_saved(s: Snapshot) -> list[Finding]:
 def _delay(s: Snapshot, rule_id: str, key: str, default: float, line: str) -> list[Finding]:
     if not settings_read(s):
         return []
-    x = setting(s, key)
+    x = _read(s, key)
     if x is None:
         return _unknown(rule_id, key)
     x = float(x)
@@ -144,7 +149,7 @@ def direct_txdelay(s: Snapshot) -> list[Finding]:
 def rxdelay(s: Snapshot) -> list[Finding]:
     if not settings_read(s):
         return []
-    x = setting(s, "rxdelay")
+    x = _read(s, "rxdelay")
     if x is None:
         return _unknown("rxdelay", "rxdelay")
     x = float(x)
@@ -170,9 +175,9 @@ def rxdelay(s: Snapshot) -> list[Finding]:
 def flood_max(s: Snapshot) -> list[Finding]:
     if not settings_read(s):
         return []
-    fm = setting(s, "flood.max")
+    fm = _read(s, "flood.max")
     if fm is None:
-        if not _supported(s, (1, 3, 0)):
+        if not _supported(s, (1, 3, 0)) and not setting_lost(s, "flood.max"):
             return []
         return _unknown("flood-max", "flood.max")
     basis = "RoutingPolicy.h:15-22 isFloodHopLimitExceeded"
@@ -192,7 +197,7 @@ def flood_max(s: Snapshot) -> list[Finding]:
             " from further away stop here. The firmware default is 64.",
             evidence=[f"flood.max: {fm}"], commands=[f"set flood.max {DEFAULT_FLOOD_MAX}"],
             heuristic=True, basis="rule of thumb: fewer than 4 hops cuts off most meshes"))
-    fma = setting(s, "flood.max.advert")
+    fma = _read(s, "flood.max.advert")
     if fma is not None and int(fma) == 0 and fw_before(s, (1, 16, 0)) is not True:
         out.append(finding(
             "flood-max", "check", "Passes on no flooded adverts (flood.max.advert 0)",
@@ -200,7 +205,7 @@ def flood_max(s: Snapshot) -> list[Finding]:
             " repeater passes on none, so nodes beyond it never hear about nodes behind it.",
             evidence=[f"flood.max.advert: {int(fma)}"],
             commands=[f"set flood.max.advert {DEFAULT_FLOOD_MAX_ADVERT}"], basis=basis))
-    fmu = setting(s, "flood.max.unscoped")
+    fmu = _read(s, "flood.max.unscoped")
     if fmu is not None and int(fmu) < FLOOD_MAX_LOW:
         out.append(finding(
             "flood-max", "check", "Few hops for packets without a region scope",
@@ -216,16 +221,19 @@ def flood_max(s: Snapshot) -> list[Finding]:
         ev += [f"flood.max.unscoped: {int(fmu)}"] if fmu is not None else []
         out.append(finding("flood-max", "fine", "Flood hop limits normal",
                            "Flooded packets are passed on far enough.", evidence=ev, basis=basis))
+    for key in ("flood.max.advert", "flood.max.unscoped"):
+        if setting_lost(s, key):
+            out += _unknown("flood-max", key)
     return out
 
 
 def flood_advert(s: Snapshot) -> list[Finding]:
     if not settings_read(s):
         return []
-    v = setting(s, "flood.advert.interval")
+    v = _read(s, "flood.advert.interval")
     if v is None:
         return _unknown("flood-advert", "flood.advert.interval") if _supported(
-            s, (1, 4, 1)) else []
+            s, (1, 4, 1)) or setting_lost(s, "flood.advert.interval") else []
     v = int(v)
     basis = "MyMesh.cpp:1190-1192 updateFloodAdvertTimer"
     if v == 0:
@@ -243,7 +251,7 @@ def flood_advert(s: Snapshot) -> list[Finding]:
 def duty_cycle(s: Snapshot) -> list[Finding]:
     if not settings_read(s):
         return []
-    af = setting(s, "af")
+    af = _read(s, "af")
     if af is None:
         return _unknown("duty-cycle", "af")
     af = float(af)
@@ -288,7 +296,11 @@ def duty_cycle(s: Snapshot) -> list[Finding]:
 
 
 def loop_detect(s: Snapshot) -> list[Finding]:
-    if not settings_read(s) or fw_before(s, (1, 14, 0)) is True:
+    if not settings_read(s):
+        return []
+    if setting_lost(s, "loop.detect"):
+        return _unknown("loop-detect", "loop.detect")
+    if fw_before(s, (1, 14, 0)) is True:
         return []
     v = setting(s, "loop.detect")
     if v is None:
@@ -311,9 +323,10 @@ def loop_detect(s: Snapshot) -> list[Finding]:
 def agc(s: Snapshot) -> list[Finding]:
     if not settings_read(s):
         return []
-    v = setting(s, "agc.reset.interval")
+    v = _read(s, "agc.reset.interval")
     if v is None:
-        return _unknown("agc", "agc.reset.interval") if _supported(s, (1, 7, 1)) else []
+        return _unknown("agc", "agc.reset.interval") if _supported(
+            s, (1, 7, 1)) or setting_lost(s, "agc.reset.interval") else []
     v = int(v)
     basis = "CommonCLI.h:128-129 stored as seconds/4"
     if 1 <= v < AGC_STEP_S:

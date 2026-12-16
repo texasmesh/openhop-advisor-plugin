@@ -1,6 +1,6 @@
 'use strict';
-/* Advisor page, part 4: the Companion tab. Connect, Rotate key and Remove through openHop's
- * identity API, adapted from OpenBot's page. openHop starts a new companion at once, but a
+/* Advisor page, part 5: the Settings tab's companion card. Connect, Rotate key and Remove
+ * through openHop's identity API, adapted from OpenBot's page. openHop starts a new companion at once, but a
  * deleted one keeps its port until openHop restarts, so every new companion gets a port nobody
  * used since then (setup.retired). A Remove that fails stays listed, with Retry.
  * A4: the companion must listen on 127.0.0.1 only. That is checked on openHop's own listing
@@ -78,8 +78,8 @@ function companionReady() {
   const s = compState();
   if (s === 'ours') return { ok: true };
   if (s === 'loading') return { ok: false, why: "Checking Advisor's companion…" };
-  if (s === 'open') return { ok: false, why: "Advisor's companion accepts connections from other machines. Fix it on the Companion tab before reviewing.", tab: true };
-  if (s === 'error') return { ok: false, why: "Couldn't check Advisor's companion. See the Companion tab.", tab: true };
+  if (s === 'open') return { ok: false, why: "Advisor's companion accepts connections from other machines. Fix it on the Settings tab before reviewing.", tab: true };
+  if (s === 'error') return { ok: false, why: "Couldn't check Advisor's companion. See the Settings tab.", tab: true };
   return { ok: false, why: 'Set up Advisor’s companion first.', tab: true };
 }
 

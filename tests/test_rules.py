@@ -2,20 +2,31 @@
 
 from __future__ import annotations
 
+import copy
 import logging
 import math
+import random
+import re
+import time
 
 import pytest
 
 from advisor import rules
-from advisor.contracts import RULE_ORDER, SEVERITY_ORDER, command_is_allowed
+from advisor.contracts import (
+    REBOOT_RECENT_S, RULE_ORDER, SEVERITY_ORDER, SOURCES, command_is_allowed,
+)
 from advisor.rules import common, run_rules, start_here, summary
 from snapshots import (
-    FIRST, SETTINGS, TARGET_PUBKEY, make_snapshot, neighbours, samples, with_settings,
+    DAY, FIRST, HERE, INSTANCE, NEIGHBOURS, SETTINGS, T0, TARGET_PUBKEY, collider, context,
+    corescope_ctx, make_snapshot, meshlens_ctx, ml_node, neighbours, offset, samples,
+    with_settings,
 )
 
 SETTINGS_RULES = {"repeat", "radio-saved", "txdelay", "direct-txdelay", "rxdelay", "flood-max",
                   "flood-advert", "duty-cycle", "loop-detect", "agc", "busy-wait"}
+
+CONTEXT_RULES = ("path-id", "link-distance", "advert-history", "link-asymmetry",
+                 "heard-trend")
 
 
 def run(snap: dict, rule_id: str | None = None) -> list[dict]:
@@ -31,6 +42,8 @@ def run(snap: dict, rule_id: str | None = None) -> list[dict]:
                 assert command_is_allowed(cmd), (rid, cmd)
             if f["heuristic"]:
                 assert "rule of thumb" in f["basis"], (rid, f["title"])
+            if "sources" in f:
+                assert f["sources"] and set(f["sources"]) <= set(SOURCES), (rid, f["sources"])
     out = run_rules(snap)
     return [f for f in out if f["id"] == rule_id] if rule_id else out
 
@@ -63,7 +76,9 @@ def delta(field: str, d: int, **more) -> list[dict]:
 def test_healthy_snapshot_is_all_fine_and_every_rule_reports():
     found = run(make_snapshot())
     assert {f["severity"] for f in found} == {"fine"}
-    assert [f["id"] for f in found] == list(RULE_ORDER)
+    # Context rules (Revision 3) report nothing when their source is off; the snapshot here
+    # has no "context", so both sources are off.
+    assert [f["id"] for f in found] == [r for r in RULE_ORDER if r not in CONTEXT_RULES]
     assert all(not f["commands"] for f in found)
     assert start_here(found) == {"severity": "fine", "title": "Nothing to change",
                                  "finding_id": None}
@@ -122,7 +137,7 @@ def test_rule_that_raises_becomes_a_data_unknown(monkeypatch):
     bad = [f for f in found if f["title"] == "Rule noise-floor could not run"]
     assert len(bad) == 1 and bad[0]["id"] == "data" and bad[0]["severity"] == "unknown"
     assert not [f for f in found if f["id"] == "noise-floor"]
-    assert len(found) == len(RULE_ORDER)          # every other rule still ran
+    assert len(found) == len(RULE_ORDER) - len(CONTEXT_RULES)   # every other rule still ran
     assert start_here(found)["title"].endswith("some of the picture is missing")
 
 
@@ -763,3 +778,655 @@ def test_firmware():
     assert "65536" in one(fw((1, 18, 0)), "firmware")["meaning"]
     assert "65536" not in one(fw((1, 19, 0)), "firmware")["meaning"]
     assert sevs(fw(None), "firmware") == ["unknown"]
+
+
+# --------------------------------------------------------------------------------------
+# 0.0.2 fixes: merged noise finding (5), settings that didn't answer (3), cad before 1.17 (4),
+# neighbour table after a reboot (7)
+# --------------------------------------------------------------------------------------
+
+CAVEAT = "Weak or garbled mesh traffic also raises this reading"
+
+
+def test_noise_floor_is_one_finding_with_the_mesh_caveat():
+    # 125 kHz: ref −117.03. Median −104 is 13 dB over (check) and the 6 dB swing reaches
+    # well above ref + 10: one finding, not two.
+    f = one(_noise([-107, -101]), "noise-floor")
+    assert f["severity"] == "check" and f["title"] == "High noise floor that jumps around"
+    assert CAVEAT in f["meaning"] and f["heuristic"]
+    f = one(_noise([-97, -91]), "noise-floor")
+    assert f["severity"] == "problem" and f["title"] == "Very high noise floor that jumps around"
+    assert f["heuristic"] and "rule of thumb" in f["basis"]
+    assert CAVEAT in one(_noise([-97, -97]), "noise-floor")["meaning"]
+    assert CAVEAT in one(_noise([-116, -110], bw=62.5), "noise-floor")["meaning"]
+    assert CAVEAT not in one(_noise([-115, -115]), "noise-floor")["meaning"]
+
+
+def test_data_lists_settings_that_did_not_answer():
+    snap = make_snapshot(settings_missing=["loop.detect", "multi.acks", "bogus\nkey"])
+    f = one(snap, "data")
+    assert f["severity"] == "unknown" and f["title"] == "Couldn't read: loop.detect, multi.acks"
+    assert all("bogus" not in e for e in f["evidence"])
+    assert start_here(run(snap))["title"].startswith("Nothing to change")
+    found = run(make_snapshot(missing=["owner"], settings_missing=["cad"]), "data")
+    assert [x["title"] for x in found] == ["Could not read: owner and firmware info",
+                                           "Couldn't read: cad"]
+    many = [k for k in SETTINGS if k not in ("ver",)]
+    assert one(make_snapshot(settings_missing=many), "data")["title"] == (
+        f"Couldn't read {len(many)} settings")
+    assert one(make_snapshot(settings_missing=[]), "data")["title"] == "Everything was read"
+
+
+@pytest.mark.parametrize("rule_id,key", [
+    ("repeat", "repeat"), ("radio-saved", "radio"), ("txdelay", "txdelay"),
+    ("direct-txdelay", "direct.txdelay"), ("rxdelay", "rxdelay"), ("flood-max", "flood.max"),
+    ("flood-advert", "flood.advert.interval"), ("duty-cycle", "af"),
+    ("loop-detect", "loop.detect"), ("agc", "agc.reset.interval"),
+])
+@pytest.mark.parametrize("keep_value", [False, True])
+def test_a_setting_that_did_not_answer_is_unknown(rule_id, key, keep_value):
+    settings = copy.deepcopy(SETTINGS)
+    if not keep_value:
+        settings[key] = None
+    f = one(make_snapshot(settings=settings, settings_missing=[key]), rule_id)
+    assert f["severity"] == "unknown" and f["title"] == f"Could not read {key}"
+    assert not f["commands"]
+
+
+def test_lost_reads_on_older_firmware_still_say_unknown():
+    # Before 1.14 an unread loop.detect is silent; a read that was sent and lost is not.
+    old = {"text": None, "version": (1, 13, 0), "level": 1}
+    snap = make_snapshot(firmware=old, settings=with_settings(loop_detect=None))
+    assert sevs(snap, "loop-detect") == []
+    snap = make_snapshot(firmware=old, settings=with_settings(loop_detect=None),
+                         settings_missing=["loop.detect"])
+    assert sevs(snap, "loop-detect") == ["unknown"]
+
+
+def test_flood_max_secondary_reads_lost():
+    snap = make_snapshot(settings=with_settings(flood_max_advert=None),
+                         settings_missing=["flood.max.advert"])
+    found = run(snap, "flood-max")
+    assert [(f["severity"], f["title"]) for f in found] == [
+        ("unknown", "Could not read flood.max.advert"), ("fine", "Flood hop limits normal")]
+
+
+def test_busy_wait_lost_reads_and_cad_before_1_17():
+    lost = _flags(2, settings=with_settings(cad=None), settings_missing=["cad"])
+    f = one(lost, "busy-wait")
+    assert f["severity"] == "unknown" and f["title"] == "Could not read cad"
+    assert "cad: could not read" in f["evidence"]
+    both = _flags(2, settings=with_settings(int_thresh=14, cad=None), settings_missing=["cad"])
+    f = one(both, "busy-wait")
+    assert f["severity"] == "check" and f["commands"] == ["set int.thresh 0"]
+    # No busy-channel flag: the settings aren't needed, so nothing is missing for this rule.
+    assert sevs(_flags(0, settings_missing=["cad"]), "busy-wait") == ["fine"]
+    old = {"text": None, "version": (1, 16, 0), "level": 1}
+    snap = _flags(2, firmware=old, settings=with_settings(cad=None))
+    f = one(snap, "busy-wait")
+    assert f["severity"] == "fine" and "cad: not in this firmware (1.17+)" in f["evidence"]
+    assert "cad: not in this firmware (1.17+)" in one(snap, "err-flags")["evidence"]
+    new = _flags(2, settings=with_settings(cad=None, int_thresh=None))
+    assert "cad: unknown" in one(new, "busy-wait")["evidence"]
+
+
+def _rebooted(up: int, rows: list | None = None) -> dict:
+    return make_snapshot(status=status(first={"uptime_s": max(up - WINDOW_S, 0)},
+                                       last={"uptime_s": up}),
+                         neighbours=None if rows is None else neighbours(rows))
+
+
+WINDOW_S = 300
+
+
+def test_after_a_reboot_a_thin_neighbour_table_is_unknown():
+    thin = _rows([-4.25, -4.25])
+    for rule_id in ("neighbours", "link-margin"):
+        f = one(_rebooted(3600, thin), rule_id)
+        assert f["severity"] == "unknown"
+        assert f["title"] == ("Rebooted 1 h ago: the neighbour table refills as repeaters"
+                              " advertise")
+        assert "uptime: 3600 s" in f["evidence"] and not f["commands"]
+        assert one(_rebooted(1200, thin), rule_id)["title"].startswith("Rebooted 20 min ago")
+        assert sevs(_rebooted(REBOOT_RECENT_S, thin), rule_id) == ["check"]
+    # A good table right after a reboot stands; so does "not read".
+    assert sevs(_rebooted(600, _rows([8, 8, 8])), "neighbours") == ["fine"]
+    assert one(_rebooted(600), "neighbours")["title"] == "Neighbour list not read"
+
+
+# --------------------------------------------------------------------------------------
+# Context sources (Revision 3): source states
+# --------------------------------------------------------------------------------------
+
+def _ctx_ids(found: list[dict]) -> list[str]:
+    return [f["id"] for f in found if f["id"] in CONTEXT_RULES]
+
+
+def _full(**kw) -> dict:
+    ml = kw.pop("ml", meshlens_ctx())
+    cs = kw.pop("cs", corescope_ctx())
+    return make_snapshot(context=context(ml, cs), **kw)
+
+
+def test_healthy_snapshot_with_both_sources_is_all_fine():
+    found = run(_full())
+    assert {f["severity"] for f in found} == {"fine"}
+    assert _ctx_ids(found) == list(CONTEXT_RULES)
+    assert all(not f["commands"] for f in found)
+    for f in found:
+        if f["id"] in CONTEXT_RULES:
+            assert set(f["sources"]) & {"meshlens", "corescope"}
+            assert all(e.endswith(("(Mesh Lens)", f"(CoreScope: {INSTANCE})"))
+                       for e in f["evidence"] if "Mesh Lens" in e or "CoreScope" in e)
+    noise = one(_full(), "noise-floor")
+    assert noise["sources"] == ["repeater", "corescope"]
+    assert noise["evidence"][-1].endswith(f"(CoreScope: {INSTANCE})")
+
+
+@pytest.mark.parametrize("ml_state,cs_state", [
+    ("off", "off"), ("not_installed", "not_found"), ("not_installed", "off"),
+])
+def test_sources_not_used_report_nothing(ml_state, cs_state):
+    base = run(make_snapshot())
+    snap = make_snapshot(context=context(meshlens_ctx(), corescope_ctx(), meshlens_state=ml_state,
+                                         corescope_state=cs_state))
+    found = run(snap)
+    assert found == base           # data present but not "used" is ignored entirely
+
+
+def test_absent_or_malformed_context_is_off():
+    base = run(make_snapshot())
+    for ctx in ({}, {"sources": None}, {"sources": {"meshlens": "used"}}, []):
+        assert run(make_snapshot(context=ctx)) == base
+
+
+@pytest.mark.parametrize("state,title", [
+    ("stale", "Mesh Lens data is out of date"),
+    ("invalid", "Mesh Lens data could not be used"),
+])
+def test_meshlens_failed_is_one_unknown(state, title):
+    found = run(make_snapshot(context=context(meshlens_state=state)))
+    ctx = [f for f in found if f["id"] in CONTEXT_RULES]
+    assert [(f["id"], f["severity"], f["title"]) for f in ctx] == [("path-id", "unknown", title)]
+    assert ctx[0]["sources"] == ["meshlens"]
+
+
+@pytest.mark.parametrize("state,detail,title", [
+    ("unreachable", "timeout", "CoreScope didn't answer (timed out)"),
+    ("unreachable", "not_public", "CoreScope didn't answer (address not allowed)"),
+    ("unreachable", "budget", "CoreScope didn't answer (call budget used up)"),
+    ("unreachable", "review cancelled", "CoreScope didn't answer (review cancelled)"),
+    ("unreachable", "weird\ntext", "CoreScope didn't answer"),
+    ("unreachable", None, "CoreScope didn't answer"),
+    ("invalid", None, "CoreScope's reply could not be used"),
+])
+def test_corescope_failed_is_one_unknown(state, detail, title):
+    snap = make_snapshot(context=context(corescope_state=state, corescope_detail=detail))
+    found = run(snap)
+    unknown = [f for f in found if f.get("sources") == ["corescope"]]
+    assert [(f["id"], f["severity"], f["title"]) for f in unknown] == [
+        ("link-asymmetry", "unknown", title)]
+    assert unknown[0]["evidence"] == [f"source: (CoreScope: {INSTANCE})"]
+    # the repeater's own noise, battery and clock findings are untouched
+    for rule_id in ("noise-floor", "battery", "clock"):
+        assert "sources" not in one(snap, rule_id)
+
+
+# --------------------------------------------------------------------------------------
+# path-id
+# --------------------------------------------------------------------------------------
+
+def _pid(mode: int = 0, level: str = "minimal", confirmed: int = 0, adverts_only: int = 0,
+         *, cs: dict | None = None, **kw) -> dict:
+    size = mode + 1
+    cols = [collider(size, f"C{i}", i=i) for i in range(confirmed + adverts_only)]
+    ml = meshlens_ctx(collisions={str(size): cols})
+    for c in cols[:confirmed]:
+        ml["nodes"][c["pubkey"][:12]] = ml_node(offset(20), first_seen=T0 + 300 - DAY,
+                                                advert_count=2)
+    for c in cols[confirmed:]:
+        ml["nodes"][c["pubkey"][:12]] = ml_node(offset(20), first_seen=T0, advert_count=1)
+    settings = with_settings(path_hash_mode=mode, loop_detect=level)
+    return make_snapshot(context=context(ml, cs), settings=settings, **kw)
+
+
+@pytest.mark.parametrize("mode,level,k,titles,commands", [
+    (0, "minimal", 3, ["1-byte path ID is crowded"], ["set path.hash.mode 1"]),
+    (0, "minimal", 4, ["Loop detection may drop good floods", "1-byte path ID is crowded"],
+     ["set path.hash.mode 1"]),
+    (0, "moderate", 2, ["Loop detection may drop good floods"], ["set loop.detect minimal"]),
+    (0, "moderate", 1, ["Path ID shared, but not enough to cause drops"], []),
+    (0, "strict", 1, ["Loop detection may drop good floods"], ["set loop.detect moderate"]),
+    (0, "off", 3, ["1-byte path ID is crowded"], ["set path.hash.mode 1"]),
+    (0, "off", 2, ["Path ID shared, but not enough to cause drops"], []),
+    (1, "minimal", 1, ["Path ID shared, but not enough to cause drops"], []),
+    (1, "minimal", 2, ["Loop detection may drop good floods"], []),
+    (1, "moderate", 1, ["Loop detection may drop good floods"], ["set loop.detect minimal"]),
+    (1, "strict", 5, ["Loop detection may drop good floods"], ["set loop.detect moderate"]),
+    (2, "minimal", 1, ["Loop detection may drop good floods"], []),
+    (2, "minimal", 0, ["No other active repeater uses this path ID"], []),
+])
+def test_path_id_drop_table(mode, level, k, titles, commands):
+    found = run(_pid(mode, level, k), "path-id")
+    assert [f["title"] for f in found] == titles
+    assert [c for f in found for c in f["commands"]] == commands
+    assert all(f["severity"] in ("check", "fine") for f in found)
+    assert all(f["sources"] == ["repeater", "meshlens"] for f in found)
+
+
+def test_path_id_counts_only_corroborated_colliders():
+    # 10 colliders seen only in adverts: counted in evidence, never acted on.
+    f = one(_pid(0, "strict", 0, adverts_only=10), "path-id")
+    assert f["severity"] == "fine" and not f["commands"]
+    assert "10 more seen only in adverts, not counted (Mesh Lens)" in f["evidence"]
+    # first_seen exactly 24 h before the review counts, a second later doesn't
+    snap = _pid(0, "strict", 1)
+    assert one(snap, "path-id")["commands"] == ["set loop.detect moderate"]
+    key = snap["context"]["meshlens"]["collisions"]["1"][0]["pubkey"][:12]
+    snap["context"]["meshlens"]["nodes"][key]["first_seen"] += 1
+    assert one(snap, "path-id")["commands"] == []
+    snap["context"]["meshlens"]["nodes"][key].update(first_seen=T0 - DAY, advert_count=1)
+    assert one(snap, "path-id")["commands"] == []
+    # not in Mesh Lens nodes at all, inactive, or not really sharing the prefix: not counted
+    snap = _pid(0, "strict", 1)
+    snap["context"]["meshlens"]["nodes"].pop(key)
+    assert one(snap, "path-id")["commands"] == []
+    snap = _pid(0, "strict", 1)
+    snap["context"]["meshlens"]["collisions"]["1"][0]["active"] = "yes"
+    assert one(snap, "path-id")["commands"] == []
+    snap = _pid(0, "strict", 0)
+    snap["context"]["meshlens"]["collisions"]["1"] = [
+        {"pubkey": "aa" + "e" * 62, "name": "x", "active": True},
+        {"pubkey": TARGET_PUBKEY, "name": "me", "active": True}]
+    snap["context"]["meshlens"]["nodes"]["aa" + "e" * 10] = ml_node(offset(1))
+    snap["context"]["meshlens"]["nodes"][TARGET_PUBKEY[:12]] = ml_node(HERE)
+    assert one(snap, "path-id")["title"] == "No other active repeater uses this path ID"
+    # the same collider listed twice counts once
+    snap = _pid(0, "moderate", 1)
+    group = snap["context"]["meshlens"]["collisions"]["1"]
+    group.append(dict(group[0]))
+    assert one(snap, "path-id")["commands"] == []
+
+
+def test_path_id_corroborated_by_corescope_neighbours():
+    snap = _pid(0, "strict", 0, adverts_only=1)
+    key = snap["context"]["meshlens"]["collisions"]["1"][0]["pubkey"][:12]
+    cs = corescope_ctx(neighbours=[{"prefix": key, "name": "C0", "count": 5,
+                                    "avg_snr_db": 1.0, "distance_km": None}])
+    snap["context"] = context(snap["context"]["meshlens"], cs)
+    f = one(snap, "path-id")
+    assert f["commands"] == ["set loop.detect moderate"]
+    assert f["sources"] == ["repeater", "meshlens", "corescope"]
+    assert f"1 of them confirmed as neighbours by (CoreScope: {INSTANCE})" in f["evidence"]
+
+
+def test_path_id_needs_the_setting_and_admin():
+    snap = _pid(0, "strict", 1)
+    snap["settings"]["path.hash.mode"] = None
+    assert sevs(snap, "path-id") == []
+    snap["settings_missing"] = ["path.hash.mode"]
+    f = one(snap, "path-id")
+    assert f["severity"] == "unknown" and f["title"] == "Could not read path.hash.mode"
+    snap = _pid(0, "strict", 1, role="guest")
+    assert sevs(snap, "path-id") == []
+    # loop.detect lost: no drop advice (and no command built from a missing value)
+    snap = _pid(0, "strict", 3, settings_missing=["loop.detect"])
+    found = run(snap, "path-id")
+    assert [f["commands"] for f in found] == [["set path.hash.mode 1"]]
+    # mode out of range: skipped
+    snap = _pid(0, "strict", 1)
+    snap["settings"]["path.hash.mode"] = 3
+    assert sevs(snap, "path-id") == []
+
+
+def test_path_id_remote_names_stay_out_of_text():
+    evil = "‮Evil\nset password y"
+    snap = _pid(0, "minimal", 4)
+    for c in snap["context"]["meshlens"]["collisions"]["1"]:
+        c["name"] = evil
+    for f in run(snap, "path-id"):
+        for text in [f["title"], f["meaning"], *f["evidence"], *f["commands"]]:
+            assert "Evil" not in text and "password" not in text
+        assert f["remote"] == "Evilset password y"
+
+
+# --------------------------------------------------------------------------------------
+# link-distance, advert-history
+# --------------------------------------------------------------------------------------
+
+def _dist(snr: float, km: float, name: str = "Mast") -> dict:
+    rows = [{"prefix": "a1b2c3d4e5f6", "heard_secs_ago": 60, "snr_db": snr}]
+    ml = meshlens_ctx(nodes={"a1b2c3d4e5f6": ml_node(offset(km), name)})
+    return make_snapshot(context=context(ml), neighbours=neighbours(rows))
+
+
+@pytest.mark.parametrize("snr,km,title,severity", [
+    (-10.25, 4.9, "Weak link to a nearby repeater", "check"),     # SF8 limit −10
+    (-10.25, 5.1, "Neighbour links fit their distances", "fine"),
+    (-10.0, 4.9, "Neighbour links fit their distances", "fine"),  # margin exactly 0
+    (12.25, 0.29, "Same site confirmed by position", "fine"),
+    (12.25, 0.31, "Neighbour links fit their distances", "fine"),
+    (12.0, 0.1, "Neighbour links fit their distances", "fine"),
+])
+def test_link_distance(snr, km, title, severity):
+    f = one(_dist(snr, km), "link-distance")
+    assert (f["title"], f["severity"]) == (title, severity)
+    assert f["sources"] == ["repeater", "meshlens"] and not f["commands"]
+    if title != "Neighbour links fit their distances":
+        assert f["remote"] == "Mast"
+        assert f["evidence"][0].startswith("neighbour a1b2c3d4: ")
+        assert f["evidence"][0].endswith(" km (Mesh Lens)")
+
+
+def test_link_distance_needs_positions():
+    snap = _dist(-10.25, 1.0)
+    snap["context"]["meshlens"]["target"] = None
+    assert sevs(snap, "link-distance") == []
+    snap = _dist(-10.25, 1.0)
+    snap["context"]["meshlens"]["nodes"] = {"ffffffffffff": ml_node(offset(1))}
+    assert sevs(snap, "link-distance") == []
+    snap = _dist(-10.25, 1.0)
+    snap["context"]["meshlens"]["target"].update(lat=0.0, lon=0.0)    # no GPS fix
+    assert sevs(snap, "link-distance") == []
+
+
+def _adv(last_seen, interval=47, **kw) -> dict:
+    ml = meshlens_ctx(target=ml_node(HERE, last_seen=last_seen))
+    return make_snapshot(context=context(ml),
+                         settings=with_settings(flood_advert_interval=interval), **kw)
+
+
+def test_advert_history():
+    taken = T0 + WINDOW_S
+    assert one(_adv(taken - 2 * 47 * 3600), "advert-history")["severity"] == "fine"
+    f = one(_adv(taken - 2 * 47 * 3600 - 1), "advert-history")
+    assert f["severity"] == "check" and f["title"] == "Its adverts aren't reaching this repeater"
+    assert f["heuristic"] and not f["commands"] and f["sources"] == ["repeater", "meshlens"]
+    assert f["evidence"][0] == "last advert from it heard here: 94 h ago (Mesh Lens)"
+    old = taken - 10 * DAY
+    assert sevs(_adv(old, interval=0), "advert-history") == []
+    assert sevs(_adv(old, interval=None), "advert-history") == []
+    assert sevs(_adv(old, settings_missing=["flood.advert.interval"]), "advert-history") == []
+    assert sevs(_adv(old, role="guest"), "advert-history") == []
+    assert sevs(_adv(None), "advert-history") == []
+    assert sevs(_adv(taken + 3600), "advert-history") == []
+
+
+# --------------------------------------------------------------------------------------
+# link-asymmetry, heard-trend
+# --------------------------------------------------------------------------------------
+
+def _asym(heard_at: list[float], hears: float = 0.0) -> dict:
+    rows = _rows([hears] * len(heard_at))
+    obs = [{"prefix": r["prefix"], "name": "O", "snr_db": b} for r, b in zip(rows, heard_at)]
+    obs.append({"prefix": "ffffffffffff", "name": "stranger", "snr_db": 30.0})
+    return make_snapshot(context=context(corescope=corescope_ctx(observers=obs)),
+                         neighbours=neighbours(rows))
+
+
+def test_link_asymmetry():
+    f = one(_asym([6.0, 6.0, 9.0]), "link-asymmetry")
+    assert f["severity"] == "check" and f["title"] == "Receive side weaker than transmit side"
+    assert "transmit with less power" in f["meaning"] and f["heuristic"]
+    assert f["sources"] == ["repeater", "corescope"] and not f["commands"]
+    assert f["evidence"][-1] == "median (heard at − hears): 6 dB over 3 links"
+    assert one(_asym([5.99, 5.99, 9.0]), "link-asymmetry")["severity"] == "fine"
+    assert sevs(_asym([20.0, 20.0]), "link-asymmetry") == []
+    assert sevs(_asym([20.0, 20.0, float("nan")]), "link-asymmetry") == []
+
+
+@pytest.mark.parametrize("recent,earlier,count,expected", [
+    (-5.5, -2.5, 20, ["check"]), (-5.49, -2.5, 20, ["fine"]), (-5.5, -2.5, 19, []),
+    (-5.5, -2.5, True, []), (-5.5, None, 50, []),
+])
+def test_heard_trend(recent, earlier, count, expected):
+    cs = corescope_ctx(heard_trend={"recent_median_snr_db": recent,
+                                    "earlier_median_snr_db": earlier, "count": count})
+    found = run(make_snapshot(context=context(corescope=cs)), "heard-trend")
+    assert [f["severity"] for f in found] == expected
+    for f in found:
+        assert f["sources"] == ["corescope"] and f["heuristic"] and not f["commands"]
+
+
+# --------------------------------------------------------------------------------------
+# noise history, battery trend, clock drift (CoreScope)
+# --------------------------------------------------------------------------------------
+
+def _local(day: int, hour: int) -> float:
+    """Local wall time on 2025-12-<day> at <hour>:00 (rules classify by local time)."""
+    return time.mktime((2025, 12, day, hour, 0, 0, 0, 0, -1))
+
+
+def _hours(days: int, value, first_day: int = 8) -> list[tuple[int, int, float]]:
+    return [(first_day + d, h, value(d, h)) for d in range(days) for h in range(24)]
+
+
+def _noise_hist(points) -> dict:
+    hist = [{"t": _local(d, h), "dbm": v} for d, h, v in points]
+    return make_snapshot(context=context(corescope=corescope_ctx(noise_history=hist)))
+
+
+def _history_line(snap: dict) -> str | None:
+    lines = [e for e in one(snap, "noise-floor")["evidence"] if e.startswith("noise history")]
+    return lines[0] if lines else None
+
+
+def test_noise_history_classes():
+    steady = _history_line(_noise_hist(_hours(3, lambda d, h: -115.0)))
+    assert steady == f"noise history over 3 days: steady; median -115 dBm (CoreScope: {INSTANCE})"
+    daynight = _history_line(_noise_hist(_hours(3, lambda d, h: -109.0 if 10 <= h < 16
+                                                 else -115.0)))
+    assert "day-night, 6 dB higher 10:00-16:00 than 00:00-05:00" in daynight
+    # 5.5 dB: not day-night, and the 6-hour medians move by 5.5 at most: steady
+    under = _history_line(_noise_hist(_hours(3, lambda d, h: -109.5 if 10 <= h < 16
+                                              else -115.0)))
+    assert ": steady;" in under
+    step = _history_line(_noise_hist(_hours(3, lambda d, h: -105.0 if d == 2 else -115.0)))
+    assert "step change of 10 dB around 2025-12-10" in step
+    # under 48 h of history: not classified
+    assert _history_line(_noise_hist(_hours(2, lambda d, h: -115.0)[:48])) is None
+    # the history never changes the repeater's own verdict
+    assert one(_noise_hist(_hours(3, lambda d, h: -60.0)), "noise-floor")["severity"] == "fine"
+
+
+def _batt(night_mv, days: int = 4, voltage: float | None = 4.0) -> dict:
+    hist = [{"t": _local(d, h), "mv": night_mv(d - 8) if h < 6 else 4100}
+            for d, h, _ in _hours(days, lambda d, h: 0)]
+    return make_snapshot(context=context(corescope=corescope_ctx(battery=hist)),
+                         telemetry={"voltage": voltage, "mcu_temp_c": None})
+
+
+def test_battery_trend():
+    f = one(_batt(lambda d: 4000 - 50 * d), "battery")      # exactly −0.05 V a day
+    assert f["severity"] == "check" and f["title"] == "Battery isn't keeping up overnight"
+    assert f["heuristic"] and f["sources"] == ["repeater", "corescope"]
+    assert f["evidence"][0] == "supply voltage: 4 V (from telemetry)"
+    assert f["evidence"][1] == ("overnight low: 4 V → 3.85 V over 4 nights, -0.05 V a day"
+                                f" (CoreScope: {INSTANCE})")
+    assert one(_batt(lambda d: 4000 - 49 * d), "battery")["title"] == "Battery voltage normal"
+    # the repeater's own problem stays, the trend sits beside it
+    found = run(_batt(lambda d: 4000 - 100 * d, voltage=2.9), "battery")
+    assert [(f["severity"], f.get("sources")) for f in found] == [
+        ("problem", None), ("check", ["corescope"])]
+    # under 3 days of samples (3 days hourly spans 71 h), or fewer than 3 nights: no trend
+    assert one(_batt(lambda d: 4000 - 100 * d, days=3), "battery")["severity"] == "fine"
+    two_nights = _batt(lambda d: 4000 - 100 * d)
+    hist = two_nights["context"]["corescope"]["battery"]
+    hist[:] = [x for x in hist if x["mv"] == 4100 or x["t"] < _local(10, 0)]
+    assert one(two_nights, "battery")["severity"] == "fine"
+
+
+@pytest.mark.parametrize("drift,expected", [
+    (60.0, "fine"), (-60.0, "fine"), (60.5, "check"), (-61.0, "check"), (None, "fine"),
+    (float("inf"), "fine"),
+])
+def test_clock_drift(drift, expected):
+    cs = corescope_ctx(clock={"median_skew_s": 0.0, "drift_s_per_day": drift})
+    f = one(make_snapshot(context=context(corescope=cs)), "clock")
+    assert f["severity"] == expected
+    if expected == "check":
+        assert f["title"] == "Clock drifts" and f["commands"] == ["clock sync"]
+        assert f["sources"] == ["repeater", "corescope"]
+        assert f["evidence"][-1].endswith(f"s a day (CoreScope: {INSTANCE})")
+    found = run(make_snapshot(context=context(corescope=cs), server_time_skew_s=900.0), "clock")
+    assert [x["title"] for x in found] == (
+        ["Repeater clock is off", "Clock drifts"] if expected == "check"
+        else ["Repeater clock is off"])
+
+
+# --------------------------------------------------------------------------------------
+# C9: outside data never yields a problem or a command beyond the allowed ones
+# --------------------------------------------------------------------------------------
+
+C9_COMMANDS = re.compile(r"set path\.hash\.mode 1|set loop\.detect (off|minimal|moderate|strict)"
+                         r"|clock sync")
+
+
+def test_c9_backstop_in_run_rules(monkeypatch):
+    monkeypatch.setitem(rules._RULES, "heard-trend", lambda s: [common.finding(
+        "heard-trend", "problem", "x", "y", commands=["set repeat on", "clock sync"],
+        sources=["corescope", "bogus"], remote="a\nb", basis="b")])
+    f = one(make_snapshot(), "heard-trend")
+    assert f["severity"] == "check" and f["commands"] == ["clock sync"]
+    assert f["sources"] == ["corescope"] and f["remote"] == "ab"
+
+
+def test_c9_backstop_on_merged_findings(monkeypatch):
+    """A finding that merges the repeater's data with CoreScope's (sources repeater +
+    corescope) is held to C9 whatever its rule id: it can't become a problem or carry another
+    command on the strength of the outside data."""
+    real = rules._RULES["clock"]
+
+    def merged(s):
+        if common.source_data(s, "corescope") is None:
+            return real(s)              # the repeater's own data alone: as the real rule
+        return [common.finding(
+            "clock", "problem", "Clock drifts", "m", evidence=["e"],
+            commands=["clock sync", "set repeat on", "set agc.reset.interval 4"],
+            sources=["repeater", "corescope"], basis="b")]
+    monkeypatch.setitem(rules._RULES, "clock", merged)
+    snap = make_snapshot(context=context(corescope=corescope_ctx()))
+    assert [f["severity"] for f in rules._RULES["clock"]({**snap, "context": None})] == ["fine"]
+    assert all(command_is_allowed(c) for c in merged(snap)[0]["commands"])   # A10 keeps all
+    f = one(snap, "clock")
+    assert f["severity"] == "check" and f["commands"] == ["clock sync"]
+    assert f["sources"] == ["repeater", "corescope"]
+    # meshlens counts as outside data too
+    monkeypatch.setitem(rules._RULES, "agc", lambda s: [common.finding(
+        "agc", "problem", "x", "y", commands=["set agc.reset.interval 4"],
+        sources=["meshlens", "repeater"], basis="b")] if common.source_data(s, "meshlens")
+        else [])
+    f = one(make_snapshot(context=context(meshlens=meshlens_ctx())), "agc")
+    assert f["severity"] == "check" and f["commands"] == []
+
+
+def test_c9_backstop_keeps_what_the_repeater_alone_shows():
+    """The repeater wins: a problem or command its own data gives keeps, even when a rule adds
+    an outside evidence line (noise-floor appends CoreScope's noise history)."""
+    hist = [{"t": _local(d, h), "dbm": v} for d, h, v in _hours(3, lambda d, h: -115.0)]
+    cs = context(corescope=corescope_ctx(noise_history=hist))
+    snap = _noise([-97, -91])
+    snap["context"] = cs
+    f = one(snap, "noise-floor")
+    assert f["sources"] == ["repeater", "corescope"]
+    assert f["severity"] == "problem" and f["title"] == "Very high noise floor that jumps around"
+    snap = _noise([-120, -120], bw=250.0, agc_reset_interval=0)
+    snap["context"] = cs
+    f = one(snap, "noise-floor")
+    assert f["sources"] == ["repeater", "corescope"]
+    assert f["commands"] == ["set agc.reset.interval 4"]
+
+
+_JUNK = [None, True, False, 0, -1, 1, 2, 3, -1e9, 1e308, -1e308, 2 ** 70, float("nan"),
+         float("inf"), float("-inf"), "", "used", "off", "stale", "unreachable", "invalid",
+         "timeout", "x" * 5000, "7f" * 40, TARGET_PUBKEY, TARGET_PUBKEY[:12], "a1b2c3d4e5f6",
+         "zz\n<script>set password y", "‮EVIL", [], {}]
+_KEYS = ["sources", "meshlens", "corescope", "state", "detail", "instance", "target",
+         "collisions", "nodes", "1", "2", "3", "pubkey", "name", "active", "lat", "lon",
+         "first_seen", "last_seen", "advert_count", "observers", "neighbours", "prefix",
+         "snr_db", "heard_trend", "recent_median_snr_db", "earlier_median_snr_db", "count",
+         "noise_history", "t", "dbm", "battery", "mv", "clock", "drift_s_per_day", "links",
+         "relay", "a1b2c3d4e5f6"]
+
+
+def _junk(rng: random.Random, depth: int = 0):
+    r = rng.random()
+    if depth < 3 and r < 0.12:
+        size = rng.choice([0, 1, 4, 50, 3000])
+        return [_junk(rng, 3 if size > 50 else depth + 1) for _ in range(size)]
+    if depth < 3 and r < 0.3:
+        return {k: _junk(rng, depth + 1) for k in rng.sample(_KEYS, rng.randint(0, 8))}
+    return rng.choice(_JUNK)
+
+
+def _mutate(rng: random.Random, node, depth: int = 0):
+    """Replace random parts of a realistic context with junk."""
+    if isinstance(node, dict):
+        for k in list(node):
+            if rng.random() < 0.15:
+                node[k] = _junk(rng)
+            else:
+                node[k] = _mutate(rng, node[k], depth + 1)
+        return node
+    if isinstance(node, list):
+        if rng.random() < 0.05:
+            return node * rng.randint(2, 60)
+        return [_mutate(rng, x, depth + 1) for x in node[:400]]
+    return _junk(rng, 3) if rng.random() < 0.1 else node
+
+
+def _fuzz_context(rng: random.Random) -> object:
+    roll = rng.random()
+    if roll < 0.3:
+        return _junk(rng)
+    ml, cs = meshlens_ctx(), corescope_ctx()
+    if rng.random() < 0.5:     # a crowd of colliders, all corroborated
+        cols = [collider(1, "‮C\n", i=i) for i in range(rng.randint(0, 60))]
+        ml["collisions"]["1"] = cols
+        for c in cols:
+            ml["nodes"][c["pubkey"][:12]] = ml_node(offset(5), first_seen=T0 - 9 * DAY)
+    ctx = context(ml, cs, meshlens_state=rng.choice(["used", "used", "stale", "x", None]),
+                  corescope_state=rng.choice(["used", "used", "unreachable", "invalid", None]),
+                  corescope_detail=rng.choice(["timeout", None, "zz\n<script>"]))
+    return _mutate(rng, ctx) if roll < 0.9 else ctx
+
+
+def test_c9_fuzz_outside_data():
+    rng = random.Random(20261215)
+    base = {f["id"]: f["severity"] for f in run_rules(make_snapshot())}
+    repeater_only = set(RULE_ORDER) - set(CONTEXT_RULES) - {"noise-floor", "battery", "clock"}
+    rows = neighbours(NEIGHBOURS + [{"prefix": TARGET_PUBKEY[:2] + "c0eeeeeeee",
+                                     "heard_secs_ago": 5, "snr_db": 13.0}])
+    for i in range(300):
+        snap = make_snapshot(neighbours=rows if i % 2 else neighbours())
+        snap["context"] = _fuzz_context(rng)
+        found = run_rules(snap)
+        own = run_rules({**snap, "context": None})
+        assert not [f for f in found if f["title"].startswith("Rule ")], i
+        for f in found:
+            outside = set(f.get("sources") or []) & {"meshlens", "corescope"}
+            if f["id"] in CONTEXT_RULES or outside:
+                mine = [g for g in own if g["id"] == f["id"] and f["id"] not in CONTEXT_RULES
+                        and "repeater" in (f.get("sources") or [])]
+                assert f["severity"] != "problem" or any(
+                    g["severity"] == "problem" for g in mine), (i, f)
+                assert all(C9_COMMANDS.fullmatch(c) or any(c in g["commands"] for g in mine)
+                           for c in f["commands"]), (i, f)
+            for text in (f["title"], *f["commands"]):
+                assert "<script>" not in text and "EVIL" not in text and "\n" not in text
+            assert all("<script>" not in e and "\n" not in e for e in f["evidence"])
+            assert "\n" not in (f.get("remote") or "")
+        if i % 2 == 0:
+            # outside data never changes what the repeater's own data says
+            for f in found:
+                if f["id"] in repeater_only:
+                    assert f["severity"] == base[f["id"]], (i, f)
+
+
+def test_path_id_never_contradicts_loop_detect():
+    """At loop.detect minimal, path-id must not suggest `set loop.detect off` (the loop-detect
+    rule recommends minimal): no report may tell the operator to do both."""
+    for mode in (0, 1, 2):
+        for k in range(0, 8):
+            found = run(_pid(mode, "minimal", k), "path-id")
+            assert "set loop.detect off" not in [c for f in found for c in f["commands"]]

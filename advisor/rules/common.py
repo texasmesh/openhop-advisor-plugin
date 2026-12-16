@@ -11,7 +11,7 @@ import re
 from dataclasses import dataclass
 from typing import Any, Iterable, Optional
 
-from ..contracts import Finding, Snapshot, Version
+from ..contracts import CLI_READS, NAME_MAX, SOURCES, Finding, Snapshot, Version
 
 # Thermal noise floor + 6 dB receiver noise figure: −174 dBm/Hz + 10·log10(bw_hz) + 6.
 NOISE_FIGURE_DB = 6.0
@@ -28,12 +28,20 @@ MODE_BOOT = "since boot"
 
 def finding(rule_id: str, severity: str, title: str, meaning: str, *,
             evidence: Iterable[str] = (), commands: Iterable[str] = (),
-            heuristic: bool = False, basis: str = "") -> Finding:
-    return {
+            heuristic: bool = False, basis: str = "",
+            sources: Optional[Iterable[str]] = None, remote: Optional[str] = None) -> Finding:
+    """A finding. ``sources`` is set on findings that use outside data (Revision 3) and
+    ``remote`` carries one cleaned remote string (a name) the page renders as separate text."""
+    f: dict = {
         "id": rule_id, "severity": severity, "title": title, "meaning": meaning,
         "evidence": list(evidence), "commands": list(commands),
         "heuristic": heuristic, "basis": basis,
     }
+    if sources is not None:
+        f["sources"] = [x for x in SOURCES if x in set(sources)]
+    if remote is not None:
+        f["remote"] = remote
+    return f  # type: ignore[return-value]
 
 
 def fmt_num(x: float, decimals: int = 3) -> str:
@@ -64,6 +72,15 @@ def clean_text(text: Any, limit: int = 32) -> str:
     return _VERSION_TEXT.sub("", _CTRL.sub("", str(text)))[:limit]
 
 
+def clean_remote(text: Any) -> Optional[str]:
+    """A remote string (a node name) for a finding's ``remote`` field: controls and direction
+    marks removed, trimmed, at most NAME_MAX characters. None when nothing is left."""
+    if not isinstance(text, str):
+        return None
+    out = _CTRL.sub("", text).strip()[:NAME_MAX]
+    return out or None
+
+
 # ----------------------------------------------------------------------------------------
 # Snapshot access
 # ----------------------------------------------------------------------------------------
@@ -91,6 +108,21 @@ def settings_read(s: Snapshot) -> bool:
 
 def setting(s: Snapshot, key: str) -> Any:
     return (s.get("settings") or {}).get(key)
+
+
+SETTING_KEYS = frozenset(r["key"] for r in CLI_READS)
+
+
+def settings_missing(s: Snapshot) -> list[str]:
+    """Setting reads that were attempted and got no usable reply (fix 3), known keys only."""
+    raw = s.get("settings_missing")
+    if not isinstance(raw, list):
+        return []
+    return list(dict.fromkeys(k for k in raw if isinstance(k, str) and k in SETTING_KEYS))
+
+
+def setting_lost(s: Snapshot, key: str) -> bool:
+    return key in settings_missing(s)
 
 
 def as_bool(value: Any) -> Optional[bool]:
@@ -132,6 +164,11 @@ def field_values(s: Snapshot, name: str) -> list[int]:
 def last_field(s: Snapshot, name: str) -> Optional[int]:
     vals = field_values(s, name)
     return vals[-1] if vals else None
+
+
+def uptime_s(s: Snapshot) -> Optional[int]:
+    """Uptime from the last status sample that reported it."""
+    return last_field(s, "uptime_s")
 
 
 def recent_neighbours(s: Snapshot) -> Optional[list[dict]]:
@@ -259,3 +296,104 @@ def rates(s: Snapshot) -> dict[str, Rate]:
 def share_evidence(what: str, r: Rate) -> str:
     return (f"{what}: {fmt_num(r.value, 0)} s {r.label()} = {fmt_pct(r.share)} "
             f"(± {fmt_pct(r.precision)}, the counter counts whole seconds)")
+
+
+# ----------------------------------------------------------------------------------------
+# Context sources (Revision 3): Mesh Lens and CoreScope. Everything read from here is
+# outside data: validated on every access, never trusted for a `problem` or a command (C9).
+# ----------------------------------------------------------------------------------------
+
+OUTSIDE_SOURCES = ("meshlens", "corescope")
+_HOST = re.compile(r"[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+")
+_HEX = re.compile(r"[0-9a-f]+")
+
+
+def _context(s: Snapshot) -> dict:
+    c = s.get("context")
+    return c if isinstance(c, dict) else {}
+
+
+def source_state(s: Snapshot, src: str) -> str:
+    """The source's state; an absent or malformed context reads as "off"."""
+    sources = _context(s).get("sources")
+    st = sources.get(src) if isinstance(sources, dict) else None
+    state = st.get("state") if isinstance(st, dict) else None
+    return state if isinstance(state, str) else "off"
+
+
+def source_detail(s: Snapshot, src: str) -> Optional[str]:
+    sources = _context(s).get("sources")
+    st = sources.get(src) if isinstance(sources, dict) else None
+    detail = st.get("detail") if isinstance(st, dict) else None
+    return detail if isinstance(detail, str) else None
+
+
+def source_data(s: Snapshot, src: str) -> Optional[dict]:
+    """The source's context dict, only when its state is "used"."""
+    if source_state(s, src) != "used":
+        return None
+    data = _context(s).get(src)
+    return data if isinstance(data, dict) else None
+
+
+def source_tag(s: Snapshot, src: str) -> str:
+    """The tag that ends an evidence line using outside data: "(Mesh Lens)" or
+    "(CoreScope: scope.txme.sh)". The instance is shown only if it is a plain A-label host."""
+    if src == "meshlens":
+        return "(Mesh Lens)"
+    sources = _context(s).get("sources")
+    status = sources.get("corescope") if isinstance(sources, dict) else None
+    for where in (source_data(s, "corescope"), status):
+        host = where.get("instance") if isinstance(where, dict) else None
+        if isinstance(host, str) and len(host) <= 253 and _HOST.fullmatch(host):
+            return f"(CoreScope: {host})"
+    return "(CoreScope)"
+
+
+def num(x: Any, lo: float = -math.inf, hi: float = math.inf) -> Optional[float]:
+    """A finite real number in [lo, hi], else None (bools and strings are not numbers)."""
+    if isinstance(x, bool) or not isinstance(x, (int, float)):
+        return None
+    try:
+        v = float(x)
+    except (OverflowError, ValueError):
+        return None
+    return v if math.isfinite(v) and lo <= v <= hi else None
+
+
+def nonneg_int(x: Any) -> Optional[int]:
+    """A non-negative int (not a bool), else None."""
+    return x if isinstance(x, int) and not isinstance(x, bool) and x >= 0 else None
+
+
+def hex_prefix(x: Any, n: int = 12) -> Optional[str]:
+    """The first n hex digits of a key or prefix, lowercase; None unless all n are hex."""
+    if not isinstance(x, str) or len(x) < n:
+        return None
+    p = x[:n].lower()
+    return p if _HEX.fullmatch(p) else None
+
+
+def dict_rows(x: Any, limit: int = 2000) -> list[dict]:
+    """The dict entries of a list, at most ``limit`` of them (outside lists are capped)."""
+    if not isinstance(x, list):
+        return []
+    return [r for r in x[:limit] if isinstance(r, dict)]
+
+
+def haversine_km(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
+    """Great-circle distance in km on a 6371 km sphere."""
+    p1, p2 = math.radians(lat1), math.radians(lat2)
+    dp, dl = p2 - p1, math.radians(lon2 - lon1)
+    a = math.sin(dp / 2) ** 2 + math.cos(p1) * math.cos(p2) * math.sin(dl / 2) ** 2
+    return 2 * 6371.0 * math.asin(min(1.0, math.sqrt(a)))
+
+
+def position(node: Any) -> Optional[tuple[float, float]]:
+    """(lat, lon) of a Mesh Lens node; None when missing, out of range or 0,0 (no fix)."""
+    if not isinstance(node, dict):
+        return None
+    lat, lon = num(node.get("lat"), -90, 90), num(node.get("lon"), -180, 180)
+    if lat is None or lon is None or (lat == 0 and lon == 0):
+        return None
+    return lat, lon

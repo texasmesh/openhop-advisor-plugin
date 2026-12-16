@@ -492,3 +492,44 @@ def test_a18_logs_never_hold_cli_text_or_keys(caplog):
         msg = rec.getMessage()
         assert not any(s in msg for s in secrets), msg
     assert comp.logger.name == "advisor.companion"
+
+
+# --------------------------------------------------------------------------------------
+# cli_reply (timestamp) and last_login_server_time
+# --------------------------------------------------------------------------------------
+def test_cli_reply_returns_text_and_the_reply_timestamp():
+    async def t(fake, c):
+        cli_replies(fake, ts=1_797_000_123)
+        assert await c.cli_reply(T, "get tx") == ("> get tx", 1_797_000_123)
+        assert await c.cli(T, "get tx") == "> get tx"        # the wrapper: text only
+        with pytest.raises(NotAllowed):
+            await c.cli_reply(T, "reboot")
+    run(t)
+
+
+def test_cli_reply_late_reply_is_still_dropped():
+    async def t(fake, c):
+        cli_replies(fake, reply=lambda text: None)
+        assert await c.cli_reply(T, "get tx") is None
+        fake.deliver(fc.msg_v3("> 22", ts=5))
+        assert await c.cli_reply(T, "get repeat") is None
+        assert c.consecutive_timeouts == 2
+    run(t)
+
+
+def test_last_login_server_time_set_on_success_only(monkeypatch):
+    monkeypatch.setattr(AdvisorCompanion, "LOGIN_GRACE_S", 0.2)
+
+    async def t(fake, c):
+        assert c.last_login_server_time == {}
+        fake.script[fc.LOGIN] = lambda p: [fc.sent(timeout_ms=0)]
+        await c.login_blank(T)
+        fake.script[fc.LOGIN] = lambda p: [fc.sent(timeout_ms=0), fc.login_fail()]
+        await c.login_blank(T)
+        assert c.last_login_server_time == {}
+        fake.script[fc.LOGIN] = lambda p: [fc.sent(), fc.login_ok(server_time=1_800_000_001,
+                                                                  admin_code=0, acl=0)]
+        await c.login_blank(T)
+        assert c.last_login_server_time == {T: 1_800_000_001}
+    run(t)
+    assert AdvisorCompanion("127.0.0.1", 1).last_login_server_time == {}

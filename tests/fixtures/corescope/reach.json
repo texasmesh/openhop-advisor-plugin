@@ -1,0 +1,9 @@
+{"node": {"pubkey": "dddd9b0a1c2e3f405162738495a6b7c8d9e0f1a2b3c4d5e6f708192a3b4c5d6e", "name": "Hilltop RPT", "role": "repeater", "lat": 30.1, "lon": -97.2, "first_seen": "2026-01-02T03:04:05Z"},
+ "window": {"days": 7, "since": "2026-12-08T10:00:00Z"},
+ "reliable_tokens": ["dd"],
+ "importance": {"neighbor_degree": 3, "degree_rank": 40, "nodes_with_edges": 900, "relay_observations": 77, "bidirectional_links": 2, "direct_observers": 2},
+ "direct_observers": [{"pubkey": "AB12CD34EF5600112233445566778899AABBCCDDEEFF00112233445566778899", "name": "North Obs", "count": 41, "avg_snr": 7.25, "lat": null, "lon": null, "distance_km": null}],
+ "links": [
+  {"pubkey": "AB12CD34EF5600112233445566778899AABBCCDDEEFF00112233445566778899", "name": "North Obs", "role": "repeater", "lat": 30.2, "lon": -97.1, "we_hear": 10, "they_hear": 12, "bottleneck": 10, "bidir": true, "distance_km": 14.2},
+  {"pubkey": "0011aabbccdd00112233445566778899aabbccddeeff00112233445566778899", "name": "South Obs", "role": "repeater", "lat": null, "lon": null, "we_hear": 0, "they_hear": 4, "bottleneck": 0, "bidir": false, "distance_km": null},
+  {"pubkey": "0011aabbccdd00112233445566778899aabbccddeeff00112233445566778899", "name": "Third", "role": "repeater", "lat": null, "lon": null, "we_hear": 3, "they_hear": 3, "bottleneck": 3, "bidir": true, "distance_km": null}]}

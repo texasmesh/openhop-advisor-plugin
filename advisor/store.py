@@ -16,7 +16,7 @@ from typing import Any, Optional
 
 from .contracts import NAME_MAX, PUBKEY_RE, REVIEW_ID_RE
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 MAX_PER_PUBKEY = 20
 MAX_TOTAL = 500
 MAX_PINS = 500
@@ -26,7 +26,8 @@ CREATE TABLE IF NOT EXISTS schema_version (version INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS reviews (
   review_id TEXT PRIMARY KEY, pubkey TEXT NOT NULL, name TEXT NOT NULL,
   started_at REAL NOT NULL, finished_at REAL NOT NULL, window_s INTEGER NOT NULL,
-  role TEXT NOT NULL, fw TEXT, snapshot_json TEXT NOT NULL, report_json TEXT NOT NULL);
+  role TEXT NOT NULL, fw TEXT, snapshot_json TEXT NOT NULL, report_json TEXT NOT NULL,
+  events_json TEXT);
 CREATE INDEX IF NOT EXISTS reviews_pubkey_finished ON reviews(pubkey, finished_at);
 CREATE TABLE IF NOT EXISTS pins (
   name TEXT PRIMARY KEY, pubkey TEXT NOT NULL, pinned_at REAL NOT NULL);
@@ -69,6 +70,12 @@ class Store:
         if self._db.execute("SELECT COUNT(*) FROM schema_version").fetchone()[0] == 0:
             self._db.execute("INSERT INTO schema_version(version) VALUES (?)",
                              (SCHEMA_VERSION,))
+        # v1 -> v2: reviews.events_json (a table made by v1 lacks it).
+        cols = [r[1] for r in self._db.execute("PRAGMA table_info(reviews)")]
+        if "events_json" not in cols:
+            self._db.execute("ALTER TABLE reviews ADD COLUMN events_json TEXT")
+        self._db.execute("UPDATE schema_version SET version = ? WHERE version < ?",
+                         (SCHEMA_VERSION, SCHEMA_VERSION))
         self._db.commit()
         for suffix in ("-wal", "-shm"):
             try:
@@ -79,7 +86,8 @@ class Store:
     # ------------------------------------------------------------------ reviews
 
     def save_review(self, report: dict, snapshot: dict, *, started_at: float,
-                    window_s: int, role: str) -> None:
+                    window_s: int, role: str,
+                    events: Optional[dict] = None) -> None:
         review_id = report.get("review_id")
         if type(review_id) is not str or not REVIEW_ID_RE.fullmatch(review_id):
             raise ValueError("invalid review_id")
@@ -90,12 +98,12 @@ class Store:
               if isinstance(snapshot, dict) else None)
         row = (review_id, pubkey, name, float(started_at), finished_at, int(window_s),
                str(role), fw if isinstance(fw, str) else None, _dumps(snapshot),
-               _dumps(report))
+               _dumps(report), None if events is None else _dumps(events))
         with self._lock, self._db:
             self._db.execute(
                 "INSERT OR REPLACE INTO reviews(review_id, pubkey, name, started_at,"
-                " finished_at, window_s, role, fw, snapshot_json, report_json)"
-                " VALUES (?,?,?,?,?,?,?,?,?,?)", row)
+                " finished_at, window_s, role, fw, snapshot_json, report_json,"
+                " events_json) VALUES (?,?,?,?,?,?,?,?,?,?,?)", row)
             self._db.execute(
                 "DELETE FROM reviews WHERE review_id IN (SELECT review_id FROM reviews"
                 " WHERE pubkey = ? ORDER BY finished_at DESC, review_id DESC LIMIT -1"
@@ -123,6 +131,13 @@ class Store:
                 "SELECT report_json FROM reviews WHERE review_id = ?",
                 (str(review_id),)).fetchone()
         return json.loads(row[0]) if row else None
+
+    def events(self, review_id: str) -> Optional[dict]:
+        with self._lock:
+            row = self._db.execute(
+                "SELECT events_json FROM reviews WHERE review_id = ?",
+                (str(review_id),)).fetchone()
+        return json.loads(row[0]) if row and row[0] is not None else None
 
     def previous_report(self, pubkey: str, before_finished_at: float) -> Optional[dict]:
         _check_pubkey(pubkey)

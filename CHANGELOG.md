@@ -1,5 +1,29 @@
 # Changelog
 
+## 0.0.2-beta
+
+Advisor now shows every step of a review as it happens, can add optional outside context, and fixes the seven known issues from 0.0.1-beta.
+
+New:
+
+- **Live review view.** Seven phases (log in, identify, neighbours, settings, watch the counters, outside history, remove Advisor's access and confirm), each with the exact exchange, its timing and what Advisor took from it, and a live **What it has learned so far** board that becomes the report. History replays a past review's steps.
+- **Sources.** Every finding and fact carries a source tag (repeater, Mesh Lens or CoreScope). The repeater's own data wins when sources disagree. Outside data can only produce "worth checking" and context, never "problem", and only the commands `set path.hash.mode 1`, `set loop.detect <level>` and `clock sync`.
+- **Settings → Context** (the Companion tab is now **Settings**):
+  - **Mesh Lens**, on by default: a local, read-only read of the Mesh Lens plugin's runtime file on the same repeater. Adds neighbour positions and path-ID collisions.
+  - **CoreScope**, off by default: pick `scope.txme.sh` or `analyzer.meshtexas.org`, or type an `https` address, and press **Test**. The service (not the browser) calls it, only to public addresses over `https` with certificate checks, at most 6 calls per review and 30 per hour (Test 10 per hour, 40 per hour overall), cached 10 minutes in memory. It sees the reviewed repeater's public key, your public IP and the User-Agent `openhop-advisor/0.0`, and slow lookups appear on its public `/api/perf` page. A privacy notice says so. CoreScope is GPL-3.0; Advisor calls only its public API and uses none of its code.
+- **New rules:** path-ID collisions against loop detection, link distance, advert history, link asymmetry, a falling heard-by trend, noise history (steady, day-night or step change), battery trend and clock drift.
+- Self-removal also accepts the repeater's own "OK" reply to `setperm` as proof (under strict conditions), so access removal confirms more often.
+- "Contacts nothing outside openHop and the mesh" is now "nothing outside openHop and the mesh unless you turn on CoreScope". About tab, `docs/ATTRIBUTION.md` and the egress list are updated.
+
+Fixed (the known issues from 0.0.1-beta):
+
+- The firmware version now comes from `ver` when the owner-info request is lost, and owner info is retried once.
+- A setting whose CLI reply is lost (for example `loop.detect` or `multi.acks`) is reported as "not enough data", and "Everything was read" appears only when it is true.
+- `cad` on firmware before 1.17 says "not in this firmware" instead of unknown.
+- The noise floor gives one finding instead of two with the same evidence, and its text says weak or garbled mesh traffic also raises the reading.
+- Self-removal no longer depends only on a later blank-password login: the repeater's "OK" reply confirms it, and a `setperm` that gets no reply is resent once in the same session before the ledger takes over.
+- Right after a repeater reboots, an empty neighbour table (and the link-margin rule) says "not enough data: the table refills after a reboot" instead of "worth checking".
+
 ## 0.0.1-beta
 
 First beta of Advisor. Tested live against one MeshCore v1.16.0 repeater.

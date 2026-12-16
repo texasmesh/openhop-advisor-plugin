@@ -1,5 +1,5 @@
 'use strict';
-/* Advisor page, part 5: the Review tab. Pick a repeater, choose options, log in, watch the
+/* Advisor page, part 7: the Review tab. Pick a repeater, choose options, log in, watch the
  * review, read the report.
  * A5 target pinning: the full key is always shown; a name shared with another heard repeater,
  * or a name Advisor remembers with a different key, needs an explicit "I'm sure" tick; and the
@@ -22,13 +22,6 @@ let pwInput = null;
 const rvEls = {};
 const LIST_MAX = 60;
 const LOGIN_FAILED = "Login failed (wrong password, or the repeater didn't answer).";
-const STEP_LABEL = {
-  queued: 'Waiting to start', login: 'Logging in to the repeater', connect: 'Connecting to the companion', contact: 'Adding the repeater as a contact',
-  revoke: 'Removing Advisor’s access from an earlier review', owner: 'Reading owner info', telemetry: 'Reading telemetry',
-  neighbours: 'Reading neighbours', status: 'Reading status', settings: 'Reading settings', ver: 'Reading the firmware version',
-  sampling: 'Watching the counters', samples: 'Watching the counters', setperm: 'Removing Advisor’s admin access',
-  self_revoke: 'Removing Advisor’s admin access', analyse: 'Working out findings', analyze: 'Working out findings', disconnect: 'Finishing up',
-};
 
 function clearPw() { if (pwInput) pwInput.value = ''; }
 document.addEventListener('visibilitychange', () => { if (document.hidden) clearPw(); });
@@ -230,7 +223,7 @@ function initReview(root) {
   rvEls.pwHint = h('p', { class: 'hint', id: 'rv-pw-hint' });
   rvEls.start = h('button', { type: 'button', class: 'primary big', 'aria-describedby': 'rv-why', on: { click: startReview } });
   rvEls.why = h('p', { class: 'hint why', id: 'rv-why', 'aria-live': 'polite' });
-  rvEls.toComp = h('button', { type: 'button', class: 'link-btn', text: 'Open the Companion tab', hidden: true, on: { click: () => showTab('companion') } });
+  rvEls.toComp = h('button', { type: 'button', class: 'link-btn', text: 'Open the Settings tab', hidden: true, on: { click: () => showTab('settings') } });
   rvEls.msg = h('div', { 'aria-live': 'polite' });
   rvEls.status = h('div', { class: 'stack' });
 
@@ -368,29 +361,13 @@ function drawControls() {
 function drawStatus() {
   const r = review(), state = r.state, name = meshText(r.name, 32) || (hex64(r.pubkey) ? hex64(r.pubkey).slice(0, 8) : 'the repeater');
   if (state === 'preparing' || state === 'running') {
-    paint(rvEls.status, ['run', r.review_id, r.pubkey, name, RV.cancelling], () => {
-      rvEls.pStep = h('p', { class: 'prog-step', 'aria-live': 'polite' });
-      rvEls.pBar = h('progress', { max: 100, value: 0, 'aria-labelledby': 'h-prog' });
-      rvEls.pPct = h('span', { class: 'prog-pct' });
-      rvEls.pEta = h('p', { class: 'hint' });
-      return h('section', { class: 'panel prog', 'aria-labelledby': 'h-prog' },
-        h('h2', { class: 'display panel-title', id: 'h-prog', tabindex: '-1' }, 'Reviewing ', h('span', { class: 'plain', text: name })),
-        h('p', { class: 'sel-key' }, keyView(r.pubkey)),
-        rvEls.pStep, h('div', { class: 'prog-row' }, rvEls.pBar, rvEls.pPct), rvEls.pEta,
-        h('div', { class: 'actions' }, h('button', { type: 'button', disabled: RV.cancelling, 'aria-busy': RV.cancelling ? 'true' : null,
-          text: RV.cancelling ? 'Cancelling…' : 'Cancel review', on: { click: cancelReview } })),
-        h('p', { class: 'hint', text: 'You can leave this page; the review carries on and the report waits here.' }));
-    });
-    const p = typeof r.progress === 'number' && isFinite(r.progress) ? Math.max(0, Math.min(1, r.progress)) : 0;
-    const step = state === 'preparing' ? 'Getting ready' : STEP_LABEL[r.step] || (str(r.step, 40).replace(/[_.-]+/g, ' ') || 'Working');
-    if (rvEls.pStep.textContent !== step) rvEls.pStep.textContent = step;
-    rvEls.pBar.value = Math.round(p * 100);
-    rvEls.pPct.textContent = Math.round(p * 100) + ' %';
-    const eta = typeof r.eta_s === 'number' && isFinite(r.eta_s) && r.eta_s > 0 ? 'About ' + (r.eta_s < 90 ? Math.round(r.eta_s) + ' s' : Math.round(r.eta_s / 60) + ' min') + ' left' : '';
-    rvEls.pEta.textContent = [eta, toEpoch(r.started_at) ? 'started ' + clockTime(r.started_at) : ''].filter(Boolean).join(' · ');
+    paint(rvEls.status, ['run', r.review_id, r.pubkey, name, RV.cancelling], () => liveShell(r, name,
+      h('button', { type: 'button', disabled: RV.cancelling, 'aria-busy': RV.cancelling ? 'true' : null,
+        text: RV.cancelling ? 'Cancelling…' : 'Cancel review', on: { click: cancelReview } })));
+    drawLive(r);
   } else if (state === 'done' && isObj(r.report)) {
     paint(rvEls.status, ['done', r.review_id, str(r.report.review_id, 40)], () => panel('h-report', 'Report', null,
-      renderReport(r.report, { prefix: 'rv' })));
+      renderReport(r.report, { prefix: 'rv', sources: r.sources, events: Array.isArray(r.events) ? { events: r.events, phases: r.phases } : null })));
   } else if (state === 'failed') {
     paint(rvEls.status, ['failed', r.review_id, str(r.error, 300)], () => note('bad', 'The review of ' + name + ' didn’t finish',
       (str(r.error, 300) || 'No reason was given.') + ' Advisor tracks every login until it confirms it has no admin access left; if it can’t confirm, the banner above tells you what to do.'));

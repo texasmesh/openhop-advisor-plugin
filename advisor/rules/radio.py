@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import re
 import statistics
+import time
+from typing import Optional
 
-from ..contracts import Finding, Snapshot
+from ..contracts import REBOOT_RECENT_S, Finding, Snapshot
 from .common import (
-    SF_LIMIT, field_values, finding, fmt_num, mesh_radio, recent_neighbours, setting,
-    settings_read, thermal_ref,
+    SF_LIMIT, dict_rows, field_values, finding, fmt_num, mesh_radio, num, recent_neighbours,
+    setting, settings_read, source_data, source_tag, thermal_ref, uptime_s,
 )
 
 NOISE_PROBLEM_DB = 20        # above the thermal reference
@@ -22,8 +24,19 @@ MARGIN_DB = 6                # heuristic: a link with this much SNR to spare is 
 MARGIN_LINKS_FEW = 3         # heuristic
 COLOCATED_SNR_DB = 12        # heuristic: a neighbour this loud is likely on the same site
 
+NOISE_MESH_CAVEAT = ("Weak or garbled mesh traffic also raises this reading, so a busy site reads"
+                     " higher even with no interference.")
+NOISE_HISTORY_MIN_S = 48 * 3600   # CoreScope observer history needed before classifying it
+NOISE_DAY_HOURS = (10, 16)        # local 10:00-16:00
+NOISE_NIGHT_HOURS = (0, 5)        # local 00:00-05:00
+NOISE_DAY_NIGHT_DB = 6            # heuristic
+NOISE_STEP_BIN_S = 6 * 3600
+NOISE_STEP_DB = 6                 # heuristic
+NOISE_HISTORY_MAX = 400
+_T_MAX = 4_102_444_800.0          # 2100-01-01: later timestamps are not real samples
 
-def noise_floor(s: Snapshot) -> list[Finding]:
+
+def _noise_floor(s: Snapshot) -> list[Finding]:
     readings = field_values(s, "noise_floor")
     if not readings:
         return [finding("noise-floor", "unknown", "Noise floor not reported",
@@ -58,36 +71,119 @@ def noise_floor(s: Snapshot) -> list[Finding]:
             " physical minimum for this bandwidth, so the real noise floor is unknown. A receiver"
             " whose gain got stuck reads like this; a periodic gain reset clears it.",
             evidence=evidence, commands=commands, basis="RadioLibWrappers.cpp:101-102 clamp")]
-    out: list[Finding] = []
-    if reading - ref > NOISE_PROBLEM_DB:
-        out.append(finding(
-            "noise-floor", "problem", "Very high noise floor",
-            "The repeater hears more than 20 dB of noise above what the radio itself makes,"
-            " so it only hears signals that are 100 times stronger than it otherwise could."
-            " Look for nearby transmitters, electronics or a noisy power supply.",
-            evidence=evidence, basis="thermal noise −174 dBm/Hz + 10·log10(bw) + 6 dB"))
-    elif reading - ref > NOISE_CHECK_DB:
-        out.append(finding(
-            "noise-floor", "check", "High noise floor",
-            "The repeater hears more than 10 dB of noise above what the radio itself makes,"
-            " which shortens its range. Look for nearby electronics or a noisy power supply.",
-            evidence=evidence, heuristic=True, basis="rule of thumb: 10 dB above thermal"))
+    over = reading - ref
     swing = max(measured) - min(measured)
-    if swing >= NOISE_SWING_DB and max(measured) > ref + NOISE_CHECK_DB:
-        out.append(finding(
-            "noise-floor", "check", "Noise floor jumps around",
-            f"The noise floor changed by {swing} dB during the review and rose well above"
-            " normal, which points to something nearby that transmits or switches on and off.",
-            evidence=evidence, heuristic=True,
-            basis="rule of thumb: ≥ 6 dB swing reaching 10 dB above thermal"))
-    if not out:
-        out.append(finding("noise-floor", "fine", "Noise floor normal",
-                           "The noise the repeater hears is close to what the radio makes itself.",
-                           evidence=evidence, basis="thermal noise + 6 dB"))
-    return out
+    swings = swing >= NOISE_SWING_DB and max(measured) > ref + NOISE_CHECK_DB
+    swing_text = (f"The noise floor changed by {swing} dB during the review and rose well above"
+                  " normal, which points to something nearby that transmits or switches on and"
+                  " off.")
+    swing_basis = "rule of thumb: ≥ 6 dB swing reaching 10 dB above thermal"
+    if over > NOISE_PROBLEM_DB:
+        severity, title, heuristic = "problem", "Very high noise floor", False
+        meaning = ("The repeater hears more than 20 dB of noise above what the radio itself"
+                   " makes, so it only hears signals that are 100 times stronger than it"
+                   " otherwise could. Look for nearby transmitters, electronics or a noisy power"
+                   " supply.")
+        bases = ["thermal noise −174 dBm/Hz + 10·log10(bw) + 6 dB"]
+    elif over > NOISE_CHECK_DB:
+        severity, title, heuristic = "check", "High noise floor", True
+        meaning = ("The repeater hears more than 10 dB of noise above what the radio itself"
+                   " makes, which shortens its range. Look for nearby electronics or a noisy"
+                   " power supply.")
+        bases = ["rule of thumb: 10 dB above thermal"]
+    elif swings:
+        return [finding("noise-floor", "check", "Noise floor jumps around",
+                        swing_text + " " + NOISE_MESH_CAVEAT, evidence=evidence, heuristic=True,
+                        basis=swing_basis)]
+    else:
+        return [finding("noise-floor", "fine", "Noise floor normal",
+                        "The noise the repeater hears is close to what the radio makes itself.",
+                        evidence=evidence, basis="thermal noise + 6 dB")]
+    if swings:
+        title += " that jumps around"
+        meaning += " " + swing_text
+        heuristic = True
+        bases.append(swing_basis)
+    return [finding("noise-floor", severity, title, meaning + " " + NOISE_MESH_CAVEAT,
+                    evidence=evidence, heuristic=heuristic, basis="; ".join(bases))]
+
+
+def _noise_history(s: Snapshot) -> Optional[str]:
+    """CoreScope's observer noise history for this repeater, classified as steady, day-night
+    or a step change; None unless it covers at least 48 hours."""
+    cs = source_data(s, "corescope")
+    if cs is None:
+        return None
+    pts: list[tuple[float, float]] = []
+    for r in dict_rows(cs.get("noise_history"), NOISE_HISTORY_MAX):
+        t, dbm = num(r.get("t"), 0, _T_MAX), num(r.get("dbm"), -160, 0)
+        if t is not None and dbm is not None:
+            pts.append((t, dbm))
+    if len(pts) < 2:
+        return None
+    pts.sort()
+    t0, span = pts[0][0], pts[-1][0] - pts[0][0]
+    if span < NOISE_HISTORY_MIN_S:
+        return None
+    hours = [(time.localtime(t).tm_hour, d) for t, d in pts]
+    day = [d for h, d in hours if NOISE_DAY_HOURS[0] <= h < NOISE_DAY_HOURS[1]]
+    night = [d for h, d in hours if NOISE_NIGHT_HOURS[0] <= h < NOISE_NIGHT_HOURS[1]]
+    kind = "steady"
+    if day and night and (statistics.median(day) - statistics.median(night)
+                          >= NOISE_DAY_NIGHT_DB):
+        diff = statistics.median(day) - statistics.median(night)
+        kind = f"day-night, {fmt_num(diff, 1)} dB higher 10:00-16:00 than 00:00-05:00"
+    else:
+        bins: dict[int, list[float]] = {}
+        for t, d in pts:
+            bins.setdefault(int((t - t0) // NOISE_STEP_BIN_S), []).append(d)
+        order = sorted(bins)
+        medians = [statistics.median(bins[i]) for i in order]
+        best, at = 0.0, None
+        for i in range(1, len(medians)):
+            jump = medians[i] - medians[i - 1]
+            if abs(jump) > abs(best):
+                best, at = jump, order[i]
+        if at is not None and abs(best) >= NOISE_STEP_DB:
+            when = time.strftime("%Y-%m-%d", time.localtime(t0 + at * NOISE_STEP_BIN_S))
+            kind = f"step change of {fmt_num(best, 1)} dB around {when}"
+    median = statistics.median(d for _, d in pts)
+    return (f"noise history over {fmt_num(span / 86400, 1)} days: {kind}; median"
+            f" {fmt_num(median, 1)} dBm {source_tag(s, 'corescope')}")
+
+
+def noise_floor(s: Snapshot) -> list[Finding]:
+    found = _noise_floor(s)
+    line = _noise_history(s)
+    if line is not None:
+        for f in found:
+            f["evidence"].append(line)
+            f["sources"] = ["repeater", "corescope"]  # type: ignore[typeddict-unknown-key]
+    return found
+
+
+def _after_reboot(s: Snapshot, found: list[Finding]) -> list[Finding]:
+    """Fix 7: within REBOOT_RECENT_S of a reboot the neighbour table is still refilling, so a
+    thin table is not evidence of anything. Only `check` results are replaced."""
+    up = uptime_s(s)
+    if up is None or up >= REBOOT_RECENT_S or not any(f["severity"] == "check" for f in found):
+        return found
+    ago = f"{up // 60} min" if up < 3600 else f"{fmt_num(up / 3600, 1)} h"
+    rule_id = found[0]["id"]
+    evidence = [e for f in found for e in f["evidence"]] + [f"uptime: {up} s"]
+    return [finding(
+        rule_id, "unknown",
+        f"Rebooted {ago} ago: the neighbour table refills as repeaters advertise",
+        "The repeater restarted recently and starts with an empty neighbour table. It fills as"
+        " neighbours advertise, which can take hours, so this was not judged. Review again"
+        " later.", evidence=evidence, basis="uptime under 6 h (REBOOT_RECENT_S)")]
 
 
 def neighbours(s: Snapshot) -> list[Finding]:
+    return _after_reboot(s, _neighbours(s))
+
+
+def _neighbours(s: Snapshot) -> list[Finding]:
     nb = s.get("neighbours")
     if nb is None:
         return [finding("neighbours", "unknown", "Neighbour list not read",
@@ -131,6 +227,10 @@ def _sf(s: Snapshot):
 
 
 def link_margin(s: Snapshot) -> list[Finding]:
+    return _after_reboot(s, _link_margin(s))
+
+
+def _link_margin(s: Snapshot) -> list[Finding]:
     recent = recent_neighbours(s)
     if recent is None:
         return [finding("link-margin", "unknown", "Link margin not checked",

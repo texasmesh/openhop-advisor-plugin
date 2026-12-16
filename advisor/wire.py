@@ -42,7 +42,7 @@ class ParseError(ValueError):
 # C0, DEL and C1 become a space (so "a\nb" reads "a b", not "ab"); bidi controls, the Arabic
 # letter mark and the BOM are zero-width and are dropped outright.
 _CONTROL_RE = re.compile("[\x00-\x1f\x7f-\x9f]")
-_INVISIBLE_RE = re.compile("[؜‎‏‪-‮⁦-⁩﻿]")
+_INVISIBLE_RE = re.compile("[\u061c\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069\ufeff]")
 _SPACE_RE = re.compile(r"\s+")
 
 

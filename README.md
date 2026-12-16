@@ -8,7 +8,9 @@ It needs openHop Repeater 1.1.4 or newer, and a MeshCore repeater to review.
 
 ## What a review checks
 
-A review logs in to the repeater, reads what it will share, samples its status for 1, 5 or 30 minutes, and turns the numbers into findings. Each finding has a severity (problem, check, unknown or fine), a plain explanation, the evidence, and the commands to run.
+A review logs in to the repeater, reads what it will share, samples its status for 1, 5 or 30 minutes, and turns the numbers into findings. Each finding has a severity (problem, check, unknown or fine), a plain explanation, the evidence, the source of each fact, and the commands to run.
+
+The review page shows the whole thing as it happens: seven phases (log in, identify, neighbours, settings, watch the counters, outside history, remove Advisor's access and confirm), each with the exact exchange, how long it took and what Advisor took from it, and a live **What it has learned so far** board that becomes the report when the review ends.
 
 - **Radio and noise:** the noise floor against what your bandwidth should give, a noise floor that swings, a saved radio setting that differs from the mesh's, forwarding turned off.
 - **Traffic:** how much of the time the repeater spends receiving and sending, how often it hears the same flood again, receive errors, and a transmit queue that backs up.
@@ -16,9 +18,27 @@ A review logs in to the repeater, reads what it will share, samples its status f
 - **Settings** (admin review only): the transmit delays, the receive delay, flood limits, the advert intervals, the duty cycle against your band's legal limit, loop detection, and the automatic gain reset.
 - **Health:** battery voltage, error flags the firmware keeps, the repeater's clock, and its firmware version.
 
+- **Context** (optional): Mesh Lens and CoreScope can add neighbour positions, repeaters that share your path ID, how well others hear you, and noise, battery and clock history. See [Context sources](#context-sources).
+
 Rules come from the MeshCore firmware source. Where a threshold is a judgement rather than a firmware fact, the page marks it **rule of thumb**.
 
 Older firmware gets fewer checks: the noise floor needs 1.7.0 or newer, receive errors 1.12.0, loop detection 1.14.0 and scoped flood limits 1.16.0. Advisor tells you what it could not check.
+
+## Context sources
+
+Advisor can add facts from two other places. Every finding and every fact on the board is tagged with where it came from: **repeater**, **Mesh Lens** or **CoreScope**.
+
+- **The repeater itself** is always used, and it wins. If outside data disagrees with what the repeater reports, the repeater's data is used.
+- **Mesh Lens** is on by default. If the Mesh Lens plugin is installed on the same repeater, Advisor reads its runtime file (a local, read-only file read) for node positions and repeaters that share a path ID. Nothing leaves the machine, and Advisor never writes to Mesh Lens.
+- **CoreScope** is off by default. It is a public mesh analyser. When you turn it on, Advisor asks it how others hear the repeater and for its noise, battery and clock history.
+
+Outside data can only produce **worth checking** and context. It never produces **problem**, and the only commands it can lead to are `set path.hash.mode 1`, `set loop.detect <level>` and `clock sync`.
+
+Turn them on and off under **Settings → Context**. For CoreScope, pick `scope.txme.sh` or `analyzer.meshtexas.org`, or type an `https` address, and use **Test** to check it answers.
+
+When CoreScope is on, Advisor shows this notice:
+
+> Advisor sends the public key of the repeater you review to this CoreScope server. Anyone running it could learn which repeater you're checking, and slow lookups appear on its public /api/perf page. The server also sees your public IP address. Nothing else is sent: no passwords, no keys of your own.
 
 ## Privacy and security
 
@@ -27,7 +47,8 @@ Older firmware gets fewer checks: the noise floor needs 1.7.0 or newer, receive 
 - **Advisor removes its own access.** MeshCore keeps the key of anyone who logs in as admin as a permanent admin, even after you change the password. So after an admin review Advisor runs `setperm <its own key> 0` on the repeater, which deletes its own entry. That is the only write Advisor ever makes.
 - **A ledger tracks it.** Until a removal is confirmed, Advisor keeps a record, retries it at start-up and before each review, and shows a banner on its page. The banner has the command to run by hand if it can't.
 - **Its own companion.** Advisor uses its own openHop companion, created with one click on its page. It is bound to `127.0.0.1` and never advertises.
-- **Nothing leaves openHop and the mesh.** No CoreScope, no GitHub, no internet. Advisor talks to openHop on this machine and to the repeater you pick, over the mesh.
+- **Nothing outside openHop and the mesh unless you turn on CoreScope.** No GitHub, no telemetry. Advisor talks to openHop on this machine and to the repeater you pick, over the mesh. CoreScope is off by default. If you turn it on, Advisor's service (not your browser) calls the instance you chose, over `https` with certificate checks and only to public addresses. It sends the reviewed repeater's public key in the address, and the server sees your public IP and the User-Agent `openhop-advisor/0.0`. See [Context sources](#context-sources).
+- **Mesh Lens is read locally.** The read stays on the repeater.
 - **Everything the repeater sends back is treated as untrusted.** Replies are length-checked and cleaned, and shown as plain text. Commands in findings come from fixed templates, never from remote text.
 - **Location is discarded.** The repeater's location telemetry is dropped before anything is stored.
 
@@ -60,9 +81,11 @@ Each review uses the mesh, so Advisor limits itself.
 - At most 6 reviews an hour.
 - At most one review per repeater every 10 minutes.
 
+If you turn on CoreScope, Advisor also limits what it asks of it: at most 6 calls per review and 30 per hour, plus up to 10 an hour for the **Test** button and 40 an hour overall. Answers are cached in memory for 10 minutes.
+
 ## Data it keeps
 
-Review history (the snapshot and findings of each review) is stored in the plugin's data folder, mode `0600`: at most 20 per repeater and 500 in all, oldest dropped first. **Forget this repeater** and **Forget all** delete one repeater's history, or all of it. The password is never stored.
+Review history (the snapshot, findings and step-by-step record of each review) is stored in the plugin's data folder, mode `0600`: at most 20 per repeater and 500 in all, oldest dropped first. **Forget this repeater** and **Forget all** delete one repeater's history, or all of it. The password is never stored.
 
 ## Development
 

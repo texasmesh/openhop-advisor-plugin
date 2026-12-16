@@ -46,25 +46,38 @@ directory). The plugin-manager socket is `<data>/../../../plugin-manager.sock`, 
 |---|---|---|
 | `config.json` | written by the page (openHop's plugin settings API) | openHop's |
 | `runtime.json`, `mailbox.json` | written by the service, atomically | 0600 |
-| `state.json` | `{"schema": 1, "advisor_key", "review_starts", "last_start", "retry_mesh"}`: the companion key from the last session, the A12 limit clocks and the times of the last hour's ledger-retry mesh requests, so all survive a restart | 0600 |
+| `state.json` | `{"schema": 1, "advisor_key", "review_starts", "last_start", "retry_mesh", "corescope_calls": {"review": [t], "test": [t]}, "corescope_instance": {"instance", "changed_at"}}`: the companion key from the last session, the A12 limit clocks, the times of the last hour's ledger-retry mesh requests and CoreScope calls (C6), and the CoreScope instance with when it last changed (C8), so all survive a restart | 0600 |
 | `revoke.json` | the revocation ledger (A2, below) | 0600 |
-| `advisor.db` | review history, SQLite (A14) | 0600, dir 0700 |
+| `advisor.db` | review history, SQLite (A14): report, snapshot and (Revision 3) the event log `{events, phases, learned, sources}` of each review | 0600, dir 0700 |
 
 ## config.json
 
 ```json
 {"schema_version": 1,
  "companion": {"name": "", "host": "127.0.0.1", "port": 0},
- "setup": {"retired": [], "remove_failed": []}}
+ "setup": {"retired": [], "remove_failed": []},
+ "context": {"meshlens": true, "corescope": {"enabled": false, "url": ""}}}
 ```
 
-The page owns this file; the service only reads `companion` (and `_cmd`).
+The page owns this file; the service only reads `companion`, `context` (and `_cmd`).
 
 - `companion.name`: the openHop companion identity's name (display only, cleaned, ≤ 32).
 - `companion.host`: must be loopback (`127.0.0.1`, `::1`, `localhost`). Anything else is a
   problem, `runtime.companion.state` is `"error"`, and `prepare` / `review` are refused (A4).
 - `companion.port`: integer 1-65535; 0 or missing means not set up (`state` `"unset"`).
 - `setup`: the page's own bookkeeping; ignored by the service.
+- `context` (Revision 3; defaults `contracts.CONTEXT_DEFAULTS`, also when absent):
+  - `meshlens`: bool. Read Mesh Lens's `runtime.json` from `<plugins>/meshlens/data/`, where
+    `<plugins>` is the parent of Advisor's own plugin directory (never from config).
+  - `corescope.enabled`: bool, off by default. `corescope.url`: `https://<host>` with an
+    optional `:443` and `/` only (C1); stored as typed, used as its A-label host. Checked on
+    every use (each review, each Test); an invalid URL while enabled is a problem, the
+    review's CoreScope source is `invalid`, and nothing is sent.
+  - A review takes these settings when it starts (C8); a change applies to the next one.
+    Changing the instance or turning CoreScope off drops its client and cache, never the
+    budgets: the hourly ones (C6) are shared by every instance and kept in `state.json`
+    (`corescope_calls`, the last hour's stamps), so neither a change, a toggle nor a restart
+    resets them. The per-review count (6) is per review.
 - Bad values fall back to the default with a problem. Unknown keys are kept and ignored.
 
 ## `_cmd` mailbox
@@ -91,10 +104,11 @@ written to mailbox.json, and are purged by `forget` (every result mentioning tha
 | `review` | `pubkey`, `window_s` ∈ {60, 300, 1800}, `role` ∈ {guest, read_only, read_write, admin}, `fw_level` (int 0-9999 or null) | `{"started": true, "review_id": "r-<13-digit ms>-<6 [a-z0-9]>"}` |
 | `cancel` | none | `{"cancelled": bool}` |
 | `history` | `pubkey` | `{"reviews": [{"review_id", "finished_at", "window_s", "role", "fw", "counts"}]}` (newest first, ≤ 20) |
-| `report` | `review_id` | `{"report": <Report>}`; an error when unknown or over 256 KiB |
+| `report` | `review_id` | `{"report": <Report>}`; an error when unknown or over 256 KiB. The report also carries `events` (`{"events", "phases", "learned", "sources"}`, how the review ran, for History's replay) and `sources`, unless that would make it too large |
 | `forget` | `pubkey` | `{"forgotten": n}`: that repeater's reviews and pins |
 | `forget_all` | none | `{"forgotten": n}` |
 | `revoke_retry` | none | `{"pending": [...]}` (the ledger when asked); starts a ledger retry in the background, at most one per 60 s; it ignores the per-entry backoff but not the hourly budget |
+| `corescope_test` | none | `{"ok": true, "instance": "<A-label>", "nodes": int\|null}` or `{"ok": false, "error": "<category>"}` (a `contracts.CORESCOPE_ERRORS` category, e.g. `timeout`, `tls`, `budget`, `invalid_url`); refused while CoreScope is off. `GET /api/stats` on the saved instance, Test bucket: 1 per 10 s, 10 an hour |
 | `ledger_dismiss` | `pubkey` (64 hex) | `{"pending": [...]}`; removes the entry without touching the mesh, for when the operator ran `setperm <advisor key> 0` on the repeater themselves. Refused while that repeater is under review or was prepared in the last 10 minutes (the page may be logging in to it) |
 
 `prepare` refuses when the companion isn't usable (A4), a review is running, a limit is
@@ -114,9 +128,15 @@ decides what is tried, never what is allowed; a review with `role: "admin"` alwa
 the self-revoke.
 
 `forget` / `forget_all` refuse while a review of that repeater (any, for `forget_all`) runs.
+Both also delete the stored events of those reviews and clear the CoreScope cache.
 
 ### A review, as the service runs it
 
+0. Context (Revision 3): Mesh Lens is read (a local file, in a thread) when on. CoreScope,
+   when on, starts as its own task with a 20 s wall budget (`CORESCOPE_REVIEW_BUDGET_S`):
+   it asks, in `CORESCOPE_REVIEW_ORDER`, until 6 calls (`CORESCOPE_PER_REVIEW`) or a budget
+   refusal; the first answer being a 404 makes the source `not_found`, a failure
+   `unreachable`. Nothing on the mesh ever waits for it (C5).
 1. Due ledger entries for other repeaters are retried first (at most 2 min; a failure there
    never stops the review or its revoke).
 2. One companion session (budget 45 mesh requests, 3 of them kept back for step 3): blank
@@ -128,8 +148,17 @@ the self-revoke.
    confirm check. Otherwise, when the entry is still on the ledger: the confirm check first,
    and setperm + a second check only if it answers admin. This runs on done, cancel and
    failure; on a fresh connection when the session's was taken (A1, A2).
-4. Rules → report, saved to `advisor.db` (also for a cancelled or failed review that read
-   something), and shown in `runtime.review.report`.
+   Fix 6 / C12: the setperm reply clears the entry at once (compare-and-clear, no check
+   needed) only when its text is exactly `OK`, its timestamp is no earlier than the
+   `server_time` of this session's own login to that repeater, and the entry's
+   `advisor_key` is the session's key. Any other reply goes on to the check. No reply: the
+   setperm is sent once more (if the session can still afford it and the check), then the
+   check.
+4. Only then does the review wait for CoreScope, for what is left of its 20 s; still running
+   → cancelled, source `unreachable` (`timeout`).
+5. Rules (on the snapshot plus `context`) → report, saved to `advisor.db` with the event log
+   (also for a cancelled or failed review that read something), and shown in
+   `runtime.review.report`.
 
 ### The revocation ledger (A2, Revision 2)
 
@@ -189,9 +218,17 @@ the self-revoke.
   "limits": {"reviews_last_hour": 0, "max_per_hour": 6, "next_allowed": {"<64 hex>": 1797031500.0}},
   "review": {"state": "idle|preparing|running|done|failed|cancelled", "review_id", "pubkey",
              "name", "step", "progress": 0.0, "started_at", "eta_s", "error",
+             "role": "guest|read_only|read_write|admin|null", "window_s": 300,
+             "mesh_requests": 0,
+             "sources": {"meshlens": SourceStatus, "corescope": SourceStatus} | null,
+             "events": [Event], "phases": {phase: {"state", "result", "reason"}} | null,
+             "learned": {topic: [LearnedItem]},
              "report": {"review_id", "pubkey", "name", "finished_at", "findings",
                         "start_here", "summary",
-                        "previous": {"review_id", "finished_at", "counts"} | null} | null}
+                        "previous": {"review_id", "finished_at", "counts"} | null} | null},
+  "context_status": {"meshlens": SourceStatus | null,
+                     "corescope": {"state": "off|configured|invalid", "instance": "<A-label>|null",
+                                   "changed_at": "<epoch seconds>|null"}}
 }
 ```
 
@@ -207,3 +244,28 @@ the self-revoke.
   `neighbours`, `status`, `ver`, `settings`, `samples`, `setperm`, `analyse`; `progress` 0-1;
   `eta_s` an estimate. `review.error` for `failed` is short text, e.g. "another client took
   the companion" (A4). Only the current report is kept here (A14); older ones via `report`.
+- Revision 3, the live view. `Event`, `LearnedItem` and `SourceStatus` are the TypedDicts in
+  `advisor/contracts.py` (Revision 3 block); phases are `contracts.PHASES` in that order,
+  each `todo|running|done|skipped` with a one-line `result` (done) or `reason` (skipped);
+  sources, event states and topics are `SOURCES`, `EVENT_STATES`, `TOPICS`, CoreScope source
+  states `SOURCE_STATES`. At most `MAX_EVENTS` events; text capped per contracts; keys in
+  `request`/`reply` shortened to 6 hex + "…"; titles, whys, takeaways and learned `text` are
+  Advisor's own templates (`collect.STEP_TEXT`) with numbers it formatted: remote text only
+  ever in `remote`. CoreScope events carry `instance`.
+  - `role`: the page's requested role until Advisor's own blank login answers, then the
+    role it answered with. `mesh_requests`: requests this review sent (budget 45).
+  - `sources` starts as `off` for both; Mesh Lens is set once read; CoreScope reads `used`
+    with detail `asking` while its task runs, and gets its final state (`used`,
+    `not_found`, `unreachable` with the error category as `detail`) only when it finishes
+    or its budget runs out. Phase `history` is skipped at the start only when CoreScope is
+    off or invalid.
+  - The learned board's items are `provisional` while the review runs; when it ends they
+    are final (the report then takes over the same topics).
+  - While a review runs, runtime.json is rewritten at most once a second (a change within
+    that second is written when it ends).
+- `context_status` (the Settings card): Mesh Lens's state, re-read every 60 s and when the
+  setting changes, without any target (`off` when turned off); CoreScope `off`,
+  `configured` (with its A-label `instance`) or `invalid`. `changed_at` (C8): when the
+  service last saw the configured instance change or CoreScope turned on (kept in
+  `state.json` as `corescope_instance`, so a restart keeps it); `null` unless `configured`.
+  The card shows it as "Server set <relative time> (<local date and time>)".

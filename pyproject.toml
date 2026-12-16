@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "openhop-advisor-plugin"
-version = "0.0.1-beta"
+version = "0.0.2-beta"
 description = "Reviews a MeshCore repeater you operate over the mesh and suggests settings to change. Advice only; never sees your password or changes the repeater."
 readme = "README.md"
 requires-python = ">=3.10"

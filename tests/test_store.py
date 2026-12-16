@@ -152,3 +152,50 @@ def test_db_has_no_stray_secret(tmp_path):
     save(s, 1)
     s.close()
     assert b"hunter2" not in p.read_bytes()
+
+
+def test_events_round_trip_and_forget(st):
+    r, s = make(1)
+    ev = {"log": [{"t": 1, "what": "login"}], "n": 2}
+    st.save_review(r, s, started_at=1.0, window_s=60, role="admin", events=ev)
+    save(st, 2)                                   # no events
+    assert st.events(rid(1)) == ev
+    assert st.events(rid(2)) is None and st.events("nope") is None
+    st.forget(PK)
+    assert st.events(rid(1)) is None
+    st.save_review(r, s, started_at=1.0, window_s=60, role="admin", events=ev)
+    st.forget_all()
+    assert st.events(rid(1)) is None
+    assert st._db.execute("SELECT COUNT(*) FROM reviews").fetchone()[0] == 0
+
+
+def test_migrates_v1_database(tmp_path):
+    import sqlite3
+    p = tmp_path / "old" / "advisor.db"
+    p.parent.mkdir()
+    db = sqlite3.connect(str(p))
+    db.executescript("""
+CREATE TABLE schema_version (version INTEGER NOT NULL);
+INSERT INTO schema_version VALUES (1);
+CREATE TABLE reviews (
+  review_id TEXT PRIMARY KEY, pubkey TEXT NOT NULL, name TEXT NOT NULL,
+  started_at REAL NOT NULL, finished_at REAL NOT NULL, window_s INTEGER NOT NULL,
+  role TEXT NOT NULL, fw TEXT, snapshot_json TEXT NOT NULL, report_json TEXT NOT NULL);
+CREATE TABLE pins (name TEXT PRIMARY KEY, pubkey TEXT NOT NULL, pinned_at REAL NOT NULL);
+""")
+    r, s = make(1)
+    db.execute("INSERT INTO reviews VALUES (?,?,?,?,?,?,?,?,?,?)",
+               (rid(1), PK, "Hilltop", 1.0, 1001.0, 60, "admin", "v1", "{}",
+                '{"review_id":"%s","findings":[]}' % rid(1)))
+    db.commit()
+    db.close()
+    st = Store(str(p))
+    try:
+        assert st.report(rid(1))["review_id"] == rid(1)
+        assert st.events(rid(1)) is None
+        assert st._db.execute("SELECT version FROM schema_version").fetchall() == [(2,)]
+        st.save_review(r, s, started_at=1.0, window_s=60, role="admin", events={"a": 1})
+        assert st.events(rid(1)) == {"a": 1}
+    finally:
+        st.close()
+    Store(str(p)).close()                         # reopening a migrated db is a no-op

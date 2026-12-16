@@ -26,7 +26,11 @@ Scenario switches (also settable live: GET /_dev/set?key=value, GET /_dev/reset)
   limit=1          the hourly review limit is used up
   restart=1        create_identity answers "restart required"
   delfail=1        delete_identity fails
-  speed=14         seconds a scripted review takes
+  speed=45         seconds a scripted review takes
+  freeze=0.5       hold a running review at this fraction (for screenshots); freeze=0 runs on
+  meshlens=used    Mesh Lens as the service finds it: used|not_installed|stale|invalid
+  cs=ok            CoreScope during a review (when on in Settings): ok|timeout
+  cstest=ok        the Test button: ok|timeout|tls|not_public|connect|not_corescope|budget|...
 
 Local development only: binds 127.0.0.1, never logs request bodies (the login carries a password).
 """
@@ -66,8 +70,10 @@ HILL_A, HILL_B, RIDGE, HARBOUR = key("hilltop-a"), key("hilltop-b"), key("ridge"
 DEFAULT_SCENARIO = {
     "companion": "0", "bind": "127.0.0.1", "adverts": "ok", "auth": "0",
     "service": "up", "ledger": "1", "mismatch": "0", "limit": "0", "cap": "0", "damaged": "0",
-    "restart": "0", "delfail": "0", "speed": "14",
+    "restart": "0", "delfail": "0", "speed": "45", "freeze": "0", "meshlens": "used",
+    "cs": "ok", "cstest": "ok",
 }
+CS_INSTANCES = ("scope.txme.sh", "analyzer.meshtexas.org")
 
 
 def ledger_entry(pk: str, name: str, status: str, now: float, **kw) -> dict:
@@ -101,7 +107,10 @@ def rid(t: float) -> str:
 
 
 # ---------------------------------------------------------------------------------- reports
-def findings_for(role: str) -> list[dict]:
+def findings_for(role: str, ctx: dict | None = None) -> list[dict]:
+    ctx = ctx or {"meshlens": "off", "cs_on": False, "cs": "ok", "instance": None}
+    cs_used = ctx["cs_on"] and ctx["cs"] == "ok"
+    tag = " (CoreScope: %s)" % ctx["instance"]
     f = []
     if role == "admin":
         f += [
@@ -230,7 +239,94 @@ def findings_for(role: str) -> list[dict]:
             "heuristic": False,
             "basis": "firmware: MyMesh.cpp:147 (CLI needs admin)",
         })
+    if cs_used:
+        f += [
+            {
+                "id": "link-asymmetry",
+                "severity": "check",
+                "title": "Receive side weaker than transmit side",
+                "meaning": (
+                    "Neighbours hear this repeater about 7 dB better than it hears them. That "
+                    "points at the receive side: local noise, receive gain, or the feedline."
+                ),
+                "evidence": [
+                    "3 neighbours heard both ways; median difference 7 dB" + tag,
+                    "Transmit powers differ between repeaters, so treat this as a hint",
+                ],
+                "commands": [],
+                "heuristic": True,
+                "basis": "rule of thumb: 6 dB or more over at least 3 pairs",
+                "sources": ["repeater", "corescope"],
+                "remote": "Hill East, Tower 3, Water Tank",
+            },
+            {
+                "id": "heard-trend",
+                "severity": "check",
+                "title": "Heard less well lately",
+                "meaning": "Observers hear it about 3 dB weaker this week than before.",
+                "evidence": ["Median SNR −4 dB recently, −1 dB earlier, 342 receptions" + tag],
+                "commands": [],
+                "heuristic": True,
+                "basis": "rule of thumb: 3 dB drop with 20 or more receptions",
+                "sources": ["corescope"],
+                "remote": None,
+            },
+        ]
+    if ctx["meshlens"] == "used":
+        f.append({
+            "id": "path-id",
+            "severity": "fine",
+            "title": "Path ID is unique enough",
+            "meaning": (
+                "Two other active repeaters share its first byte, but it uses 3-byte path IDs, "
+                "so loop detection won't drop good floods."
+            ),
+            "evidence": ["path.hash.mode 2 (3-byte IDs)", "2 sharing the first byte (Mesh Lens)"],
+            "commands": [],
+            "heuristic": False,
+            "basis": "firmware: Mesh.cpp (loop detection drop table)",
+            "sources": ["repeater", "meshlens"],
+            "remote": "DD-Relay, Dallas Hill",
+        })
+    if role == "admin":
+        f.append({
+            "id": "loop-detect",
+            "severity": "unknown",
+            "title": "Could not read loop.detect",
+            "meaning": "The repeater didn't answer this read, so Advisor can't judge it.",
+            "evidence": ["get loop.detect → no answer"],
+            "commands": [],
+            "heuristic": False,
+            "basis": "",
+        })
+    missing = ["loop.detect"] if role == "admin" else []
+    data_ev = ["Couldn't read: " + ", ".join(missing)] if missing else []
+    if ctx["cs_on"] and ctx["cs"] != "ok":
+        data_ev.append("CoreScope didn't answer (timeout)" + tag)
+    f.append({
+        "id": "data",
+        "severity": "unknown" if data_ev else "fine",
+        "title": "Some data is missing" if data_ev else "Everything was read",
+        "meaning": (
+            "Findings that needed it say \"not enough data\"." if data_ev
+            else "Every read Advisor tried got an answer."
+        ),
+        "evidence": data_ev,
+        "commands": [],
+        "heuristic": False,
+        "basis": "",
+    })
     f += [
+        {
+            "id": "clock",
+            "severity": "fine",
+            "title": "Clock is close",
+            "meaning": "The repeater's clock is within 2 s of this repeater's.",
+            "evidence": ["2 s behind at login"],
+            "commands": [],
+            "heuristic": False,
+            "basis": "",
+        },
         {
             "id": "battery",
             "severity": "unknown",
@@ -295,8 +391,9 @@ def findings_for(role: str) -> list[dict]:
 
 
 def make_report(pubkey: str, name: str, role: str, t: float, review_id: str,
-                previous: dict | None) -> dict:
-    f = findings_for(role)
+                previous: dict | None, ctx: dict | None = None,
+                events: dict | None = None) -> dict:
+    f = findings_for(role, ctx)
     first = next((x for x in f if x["severity"] == "problem"), None) or next(
         (x for x in f if x["severity"] == "check"), None
     )
@@ -321,6 +418,7 @@ def make_report(pubkey: str, name: str, role: str, t: float, review_id: str,
             "role": role,
         },
         "previous": previous,
+        "events": events,
     }
 
 
@@ -329,6 +427,288 @@ def counts(f: list[dict]) -> dict:
     for x in f:
         c[x["severity"]] += 1
     return c
+
+
+# ------------------------------------------------------------------------- the scripted review
+PHASES = ("login", "identify", "neighbours", "settings", "counters", "history", "cleanup")
+ROLE_WORD = {"guest": "Guest", "read_only": "Read-only", "read_write": "Read-write",
+             "admin": "Admin"}
+
+
+def short(pk: str) -> str:
+    return pk[:6] + "…"
+
+
+def step(phase, name, source, title, *, why=None, request=None, reply=None, secs=0.8,
+         state="answered", takeaway=None, topic=None, instance=None, remote=None, learn=None,
+         gap=0.4):
+    """One exchange. secs: how long it takes (script seconds); learn: (topic, key, text,
+    sources, remote) put on the board once it finishes."""
+    return {
+        "phase": phase, "step": name, "source": source, "title": title, "why": why,
+        "request": request, "reply": reply, "secs": 0 if state in ("note", "skipped") else secs,
+        "final": state, "takeaway": takeaway, "topic": topic, "instance": instance,
+        "remote": remote, "learn": learn, "gap": gap,
+    }
+
+
+def script(pk: str, role: str, ctx: dict, advisor: str) -> tuple[list[dict], dict, dict]:
+    """The exchanges of a review in order, the phases skipped (with reasons) and each phase's
+    one-line result."""
+    admin = role == "admin"
+    k, inst = short(pk), ctx["instance"]
+    cs_on, cs_ok, ml = ctx["cs_on"], ctx["cs"] == "ok", ctx["meshlens"]
+    s: list[dict] = []
+    skipped: dict[str, str] = {}
+    a = s.append
+    a(step("login", "login", "repeater", "Log in with Advisor’s key",
+           why="shows what access Advisor has", request="login (no password)",
+           reply="OK: %s, firmware level 3" % role.replace("_", "-"), secs=1.8,
+           takeaway="Logged in as %s." % ROLE_WORD[role]))
+    a(step("login", "clock", "advisor", "Compare the repeater’s clock", state="note",
+           takeaway="Its clock is 2 s behind this repeater’s.", topic="power_clock",
+           learn=("power_clock", "clock", "Clock within 2 s.", ["repeater"], None)))
+    a(step("identify", "owner", "repeater", "Read owner info", request="get owner.info",
+           secs=8, state="no_answer", takeaway="No reply; Advisor asks once more."))
+    a(step("identify", "owner.retry", "repeater", "Read owner info (second try)",
+           request="get owner.info", reply="name, firmware and owner received", secs=1.2,
+           takeaway="Firmware v1.16.0.", remote="SGRR-LHTX"))
+    a(step("identify", "telemetry", "repeater", "Read telemetry", request="telemetry",
+           reply="battery 4.16 V, 1 sensor", secs=1.4, takeaway="Battery 4.16 V.",
+           topic="power_clock",
+           learn=("power_clock", "battery", "Battery 4.16 V.", ["repeater"], None)))
+    a(step("neighbours", "neighbours.0", "repeater", "Read its neighbour table",
+           why="who it hears directly, and how well", request="neighbors 0",
+           reply="8 entries", secs=2.1, takeaway="8 neighbours, 5 heard in the last 48 h.",
+           topic="links",
+           learn=("links", "count", "5 neighbours heard in the last 48 h.", ["repeater"], None)))
+    a(step("neighbours", "neighbours.8", "repeater", "Read the next page", request="neighbors 8",
+           reply="no more entries", secs=1.5))
+    if ml == "used":
+        a(step("neighbours", "meshlens.read", "meshlens", "Read Mesh Lens on this repeater",
+               why="positions and path IDs it has collected", request="read meshlens runtime.json",
+               reply="updated 12 s ago, 214 nodes", secs=0.1,
+               takeaway="Positions for 6 of 8 neighbours.", topic="links"))
+        a(step("neighbours", "meshlens.collisions", "meshlens", "Check who shares its path ID",
+               state="note", topic="path_ids", remote="DD-Relay, Dallas Hill",
+               takeaway="2 other active repeaters start with dd; it uses 3-byte IDs.",
+               learn=("path_ids", "share", "2 other active repeaters share its first byte; "
+                      "3-byte IDs keep loop detection safe.", ["repeater", "meshlens"],
+                      "DD-Relay, Dallas Hill")))
+    elif ml in ("not_installed", "stale", "invalid"):
+        a(step("neighbours", "meshlens.read", "meshlens", "Read Mesh Lens on this repeater",
+               state="skipped", takeaway={
+                   "not_installed": "Mesh Lens isn't installed here; carrying on without it.",
+                   "stale": "Mesh Lens data is over 10 minutes old, so it isn't used.",
+                   "invalid": "Mesh Lens data couldn't be read, so it isn't used.",
+               }[ml]))
+    if cs_on and cs_ok:
+        a(step("neighbours", "corescope.health", "corescope", "Who hears it, from outside",
+               why="observers' view of this repeater", instance=inst,
+               request="GET /api/nodes/%s/health" % k, reply="11 observers", secs=0.9))
+        a(step("neighbours", "corescope.reach", "corescope", "How many links it has",
+               instance=inst, request="GET /api/nodes/%s/reach?days=7" % k,
+               reply="14 links, 9 both ways", secs=1.1, topic="links"))
+        a(step("neighbours", "corescope.neighbors", "corescope",
+               "Its neighbours, seen from outside", instance=inst,
+               request="GET /api/nodes/%s/neighbors" % k, reply="12 neighbours", secs=1.2,
+               takeaway="It hears 3 neighbours about 7 dB worse than they hear it.",
+               topic="links", remote="Hill East, Tower 3, Water Tank",
+               learn=("links", "asym", "It hears 3 neighbours ~7 dB worse than they hear it: "
+                      "points at the receive side.", ["repeater", "corescope"],
+                      "Hill East, Tower 3, Water Tank")))
+    elif cs_on:
+        a(step("neighbours", "corescope.health", "corescope", "Who hears it, from outside",
+               why="observers' view of this repeater", instance=inst,
+               request="GET /api/nodes/%s/health" % k, reply="timeout", secs=8,
+               state="failed", takeaway="CoreScope didn't answer in 8 s."))
+        a(step("neighbours", "corescope.stop", "advisor", "Stop asking CoreScope",
+               state="skipped", instance=inst,
+               takeaway="The review carries on with the repeater's own data."))
+        skipped["history"] = "CoreScope didn't answer earlier in this review"
+    else:
+        skipped["history"] = "CoreScope is off (Settings → Context)"
+    if admin:
+        a(step("settings", "ver", "repeater", "Read the firmware version", request="ver",
+               reply="v1.16.0 (Build: 02-Oct-2026)", secs=0.9))
+        reads = [
+            ("txdelay", "Flood retransmit delay", "0.5", "Firmware default.", None),
+            ("direct.txdelay", "Direct retransmit delay", "0.2", "Firmware default.", None),
+            ("rxdelay", "Receive delay", "0", "Off, which is right for most repeaters.", None),
+            ("repeat", "Forwarding", "on", "It passes packets on.", None),
+            ("flood.max", "Flood hop limit", "64", None, None),
+            ("flood.advert.interval", "How often it floods its advert", "12", "Every 12 h.",
+             "far-away nodes find it through these"),
+            ("loop.detect", "Loop detection", None, "No reply; shown as not read.", None),
+            ("path.hash.mode", "Path ID size", "2", "3-byte path IDs.", None),
+            ("af", "Airtime factor", "1.0", None, None),
+            ("radio", "Radio settings", "869.525,250,11,5", None, None),
+        ]
+        for i, (key_, title, val, take, why) in enumerate(reads):
+            a(step("settings", "cli." + key_, "repeater", title, why=why,
+                   request="get " + key_, reply=val, secs=3.2 if why else 0.7,
+                   state="answered" if val else "no_answer", takeaway=take,
+                   learn=("settings", "summary", "Delays at firmware defaults; forwarding on"
+                          + ("; flood limits normal." if i >= 4 else "."), ["repeater"], None)
+                   if i in (0, 3, 4) else None))
+    else:
+        skipped["settings"] = ("Needs the admin password: this review logged in as %s"
+                               % ROLE_WORD[role])
+    for i in range(5):
+        a(step("counters", "status.%d" % (i + 1), "repeater", "Status sample %d of 5" % (i + 1),
+               request="status", reply="rx %d %%, tx 6 %%, noise −%d dBm" % (52 + i, 106 + i % 2),
+               secs=1.0, gap=7 if i < 4 else 0.4,
+               takeaway="Noise floor −106 dBm." if i == 0 else None,
+               learn=("radio", "noise", "Noise floor −106 dBm, 14 dB above a quiet receiver.",
+                      ["repeater"], None) if i == 0 else
+               ("traffic", "rx", "Receiving about 54 % of the time.", ["repeater"], None)))
+    if cs_on and cs_ok:
+        a(step("history", "corescope.analytics", "corescope", "Heard-by trend over 7 days",
+               instance=inst, request="GET /api/nodes/%s/analytics?days=7" % k,
+               reply="342 receptions; median −4 dB now, −1 dB before", secs=1.3,
+               learn=("links", "trend", "Heard about 3 dB less well this week.", ["corescope"],
+                      None)))
+        a(step("history", "corescope.noise", "corescope", "Noise history from observers",
+               instance=inst, request="GET /api/observers/%s/metrics?resolution=1h" % k,
+               reply="168 hourly points", secs=1.6,
+               learn=("radio", "noise7d", "Noise steady over 7 days.", ["corescope"], None)))
+        a(step("history", "corescope.battery", "corescope", "Battery over 7 days",
+               instance=inst, request="GET /api/nodes/%s/battery?days=7" % k,
+               reply="7 days of samples", secs=1.0,
+               learn=("power_clock", "battery7d", "Battery holds up overnight.",
+                      ["corescope"], None)))
+    if admin:
+        a(step("cleanup", "setperm", "repeater", "Remove Advisor’s admin access",
+               request="setperm %s 0" % short(advisor), reply="OK", secs=1.4,
+               takeaway="The repeater confirmed the removal."))
+        a(step("cleanup", "confirm", "repeater", "Check the access is gone",
+               why="a blank login shows what Advisor can still do",
+               request="login (no password)", reply="OK: guest", secs=1.6,
+               takeaway="Advisor is a guest again: nothing left to remove."))
+    a(step("cleanup", "disconnect", "advisor", "Disconnect", state="note",
+           takeaway="Done with the mesh."))
+    results = {
+        "login": "%s · clock 2 s behind" % ROLE_WORD[role],
+        "identify": "v1.16.0 · 4.16 V",
+        "neighbours": "5 recent · %d sources" % (1 + (ml == "used") + (cs_on and cs_ok)),
+        "settings": "10 of 11 read",
+        "counters": "5 samples",
+        "history": "3 calls · %s" % inst,
+        "cleanup": "access removed · confirmed" if admin else "nothing to remove",
+    }
+    return s, skipped, results
+
+
+def plan_job(job: dict) -> None:
+    steps, skipped, results = script(job["pubkey"], job["role"], job["ctx"], job["advisor"])
+    t = 0.0
+    for x in steps:
+        x["at"] = t
+        t += x["secs"] + x["gap"]
+    job.update(steps=steps, skipped=skipped, results=results, script_s=t)
+
+
+def snapshot(job: dict, el: float, done: bool) -> dict:
+    """What the service would publish el seconds into the job."""
+    scale = job["dur"] / job["script_s"]
+    events, learned, sent = [], {}, 0
+    started: dict[str, list[bool]] = {}
+    for i, x in enumerate(job["steps"]):
+        start = x["at"] * scale
+        if not done and el < start:
+            break
+        fin = done or el >= (x["at"] + x["secs"]) * scale
+        if x["source"] == "repeater" and x["request"]:
+            sent += 1
+        started.setdefault(x["phase"], []).append(fin)
+        events.append({
+            "seq": i + 1, "t": job["t0"] + start, "phase": x["phase"], "step": x["step"],
+            "source": x["source"], "state": x["final"] if fin else "sent", "title": x["title"],
+            "why": x["why"], "request": x["request"],
+            "reply": x["reply"] if fin and x["final"] in ("answered", "failed") else None,
+            "ms": int(x["secs"] * 1000) if fin and x["secs"] else None,
+            "takeaway": x["takeaway"] if fin else None, "topic": x["topic"],
+            "instance": x["instance"], "remote": x["remote"],
+        })
+        if fin and x["learn"]:
+            topic, k, text, srcs, remote = x["learn"]
+            items = [it for it in learned.get(topic, []) if it["_key"] != k]
+            items.append({"_key": k, "text": text, "sources": srcs, "provisional": not done,
+                          "remote": remote})
+            learned[topic] = items
+    phases = {}
+    order = [p for p in PHASES if p in started]
+    for p in PHASES:
+        if p in job["skipped"]:
+            phases[p] = {"state": "skipped", "result": None, "reason": job["skipped"][p]}
+        elif p not in started:
+            phases[p] = {"state": "todo", "result": None, "reason": None}
+        elif done or (all(started[p]) and order[-1] != p):
+            phases[p] = {"state": "done", "result": job["results"][p], "reason": None}
+        else:
+            phases[p] = {"state": "running", "result": None, "reason": None}
+    for items in learned.values():
+        for it in items:
+            it.pop("_key", None)
+    return {"events": events, "phases": phases, "learned": learned,
+            "mesh_requests": min(sent, 45)}
+
+
+def sources_for(ctx: dict, now: float) -> dict:
+    ml = ctx["meshlens"]
+    cs = "off" if not ctx["cs_on"] else ("used" if ctx["cs"] == "ok" else "unreachable")
+    return {
+        "meshlens": {"state": ml, "detail": None, "updated_at": now - 12 if ml != "off" else None,
+                     "instance": None},
+        "corescope": {"state": cs, "detail": None if cs != "unreachable" else "timeout",
+                      "updated_at": now if cs == "used" else None,
+                      "instance": ctx["instance"] if ctx["cs_on"] else None},
+    }
+
+
+def cs_instance(url: object) -> str | None:
+    """The host of a valid https CoreScope address (a loose stand-in for the service's check)."""
+    if not isinstance(url, str) or not url:
+        return None
+    u = urlparse(url.strip())
+    host = (u.hostname or "").lower()
+    if u.scheme != "https" or u.path not in ("", "/") or u.query or u.fragment or u.username \
+            or u.port not in (None, 443) or "." not in host or host.replace(".", "").isdigit():
+        return None
+    return host
+
+
+def context_cfg(st: dict) -> dict:
+    c = st["config"].get("context")
+    c = c if isinstance(c, dict) else {}
+    cs = c.get("corescope") if isinstance(c.get("corescope"), dict) else {}
+    return {"meshlens": c.get("meshlens") is not False, "cs_on": cs.get("enabled") is True,
+            "url": cs.get("url", "")}
+
+
+def review_ctx(st: dict) -> dict:
+    """The context settings a review starts with (C8: snapshotted)."""
+    c = context_cfg(st)
+    inst = cs_instance(c["url"])
+    return {"meshlens": st["scenario"].get("meshlens", "used") if c["meshlens"] else "off",
+            "cs_on": c["cs_on"] and inst is not None, "cs": st["scenario"].get("cs", "ok"),
+            "instance": inst}
+
+
+def context_status(st: dict, now: float) -> dict:
+    c = context_cfg(st)
+    ml = st["scenario"].get("meshlens", "used") if c["meshlens"] else "off"
+    inst = cs_instance(c["url"])
+    return {
+        "meshlens": {
+            "state": ml, "detail": "Mesh Lens 1.0.0" if ml == "used" else None,
+            "updated_at": {"used": now - 3, "stale": now - 7200}.get(ml), "instance": None,
+        },
+        "corescope": {
+            "state": "off" if not c["cs_on"] else ("configured" if inst else "invalid"),
+            "instance": inst if c["cs_on"] else None,
+        },
+    }
 
 
 # ---------------------------------------------------------------------------------- state
@@ -340,6 +720,7 @@ def fresh_state(sc: dict) -> dict:
             "schema_version": 1,
             "companion": {"name": "", "host": "127.0.0.1", "port": 0},
             "setup": {"retired": [], "remove_failed": []},
+            "context": {"meshlens": True, "corescope": {"enabled": False, "url": ""}},
         },
         "identities": [{
             "name": "OpenBot",
@@ -364,7 +745,14 @@ def fresh_state(sc: dict) -> dict:
         for age in ages:
             t = now - age
             r = rid(t)
-            rep = make_report(pk, name, role, t, r, prev)
+            ctx = {"meshlens": "used", "cs_on": role == "admin", "cs": "ok",
+                   "instance": "scope.txme.sh" if role == "admin" else None}
+            job = {"pubkey": pk, "role": role, "ctx": ctx, "advisor": key("advisor"),
+                   "t0": t - 340, "dur": 340}
+            plan_job(job)
+            snap = snapshot(job, 0, True)
+            log = {k: snap[k] for k in ("events", "phases", "learned")}
+            rep = make_report(pk, name, role, t, r, prev, ctx, log)
             if prev is None:   # an older review with more trouble: "since last review" shows change
                 rep["findings"][-1]["severity"] = "check"
             st["reports"][r] = rep
@@ -441,12 +829,6 @@ def adverts() -> list[dict]:
 
 
 # ------------------------------------------------------------------------- the service's side
-REVIEW_STEPS = {
-    "guest": ["connect", "revoke", "owner", "telemetry", "neighbours", "status", "sampling",
-              "analyse"],
-    "admin": ["connect", "revoke", "owner", "telemetry", "neighbours", "status", "ver",
-              "settings", "sampling", "setperm", "analyse"],
-}
 ALLOWED_ARGS = {
     "ping": set(),
     "prepare": {"pubkey", "name", "admin"},
@@ -458,6 +840,7 @@ ALLOWED_ARGS = {
     "forget_all": set(),
     "revoke_retry": set(),
     "ledger_dismiss": {"pubkey"},
+    "corescope_test": set(),
 }
 
 
@@ -511,14 +894,22 @@ def run_cmd(st: dict, cmd: dict) -> dict:
             next((a["node_name"] for a in adverts() if a["pubkey"] == pk and a["node_name"]), "")
             or next((n for n, k in st["pins"].items() if k == pk), pk[:8])
         )
+        speed = float(st["scenario"].get("speed", "45"))
         st["job"] = {
             "pubkey": pk, "name": name, "role": args["role"], "window_s": args["window_s"],
-            "t0": now, "review_id": r,
+            "t0": now, "review_id": r, "ctx": review_ctx(st), "advisor": advisor_key(st),
+            "dur": speed * {60: 0.7, 300: 1.0, 1800: 1.4}[args["window_s"]],
         }
+        plan_job(st["job"])
+        freeze = float(st["scenario"].get("freeze", "0") or 0)
+        if 0 < freeze < 1:      # jump straight to the frozen moment
+            st["job"]["t0"] = now - freeze * st["job"]["dur"]
         st["review"] = {
             "state": "running", "review_id": r, "pubkey": pk, "name": name, "step": "connect",
-            "progress": 0, "started_at": now, "eta_s": args["window_s"] + 40, "error": None,
-            "report": None,
+            "progress": 0, "started_at": st["job"]["t0"], "eta_s": args["window_s"] + 40,
+            "error": None, "report": None, "role": args["role"], "window_s": args["window_s"],
+            "sources": sources_for(st["job"]["ctx"], now),
+            "events": [], "phases": {}, "learned": {}, "mesh_requests": 0,
         }
         return {"ok": True, "result": {"started": True, "review_id": r}}
     if action == "cancel":
@@ -527,6 +918,15 @@ def run_cmd(st: dict, cmd: dict) -> dict:
             st["review"].update(state="cancelled", step=None)
             st["job"] = None
         return {"ok": True, "result": {"cancelled": on}}
+    if action == "corescope_test":
+        time.sleep(1.2)
+        inst = cs_instance(context_cfg(st)["url"])
+        mode = st["scenario"].get("cstest", "ok")
+        if inst is None:
+            return {"ok": False, "error": "invalid_url"}
+        if mode != "ok":
+            return {"ok": False, "error": mode}
+        return {"ok": True, "result": {"ok": True, "instance": inst, "nodes": 5812}}
     if action == "history":
         return {"ok": True, "result": {"reviews": st["history"].get(args.get("pubkey"), [])[:20]}}
     if action == "report":
@@ -566,15 +966,17 @@ def tick(st: dict) -> None:
     job = st["job"]
     if not job:
         return
-    dur = float(st["scenario"].get("speed", "14")) * {60: 0.7, 300: 1.0, 1800: 1.4}[job["window_s"]]
+    dur = job["dur"]
+    freeze = float(st["scenario"].get("freeze", "0") or 0)
     el = time.time() - job["t0"]
-    steps = REVIEW_STEPS["admin" if job["role"] == "admin" else "guest"]
+    if 0 < freeze < 1:
+        el = min(el, freeze * dur)
     if el < dur:
         p = el / dur
         st["review"].update(
             progress=round(p, 3),
-            step=steps[min(len(steps) - 1, int(p * len(steps)))],
             eta_s=round((1 - p) * (job["window_s"] + 40)),
+            **snapshot(job, el, False),
         )
         return
     now = time.time()
@@ -584,7 +986,9 @@ def tick(st: dict) -> None:
         "review_id": hist[0]["review_id"], "finished_at": hist[0]["finished_at"],
         "counts": hist[0]["counts"],
     } if hist else None
-    rep = make_report(pk, job["name"], job["role"], now, job["review_id"], prev)
+    snap = snapshot(job, el, True)
+    log = {k: snap[k] for k in ("events", "phases", "learned")}
+    rep = make_report(pk, job["name"], job["role"], now, job["review_id"], prev, job["ctx"], log)
     st["reports"][job["review_id"]] = rep
     hist.insert(0, {
         "review_id": job["review_id"], "finished_at": now, "window_s": job["window_s"],
@@ -595,7 +999,7 @@ def tick(st: dict) -> None:
     st["next_allowed"][pk] = now + 600
     # After the revoke the service confirms removal and drops the entry.
     st["ledger"] = [e for e in st["ledger"] if e["pubkey"] != pk]
-    st["review"].update(state="done", progress=1, step=None, eta_s=0, report=rep)
+    st["review"].update(state="done", progress=1, step=None, eta_s=0, report=rep, **snap)
     st["job"] = None
 
 
@@ -629,6 +1033,7 @@ def runtime(st: dict) -> dict:
             "next_allowed": {k: v for k, v in st["next_allowed"].items() if v > now},
         },
         "review": st["review"],
+        "context_status": context_status(st, now),
     }
 
 
