@@ -1,0 +1,87 @@
+name: Security
+
+# Advisory scans; neither job is a required check.
+#   zizmor    audits these workflows; findings go to the Security tab (code
+#             scanning) and the log, and don't fail the job.
+#   pip-audit checks the installed dependencies against known
+#             vulnerabilities, and fails when it finds one.
+
+on:
+  pull_request:
+  push:
+    branches: ["main"]
+  schedule:
+    - cron: "23 6 * * 1"
+
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  zizmor:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      security-events: write
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.11"
+
+      - name: Install zizmor
+        run: python -m pip install zizmor==1.33.1
+
+      # --no-exit-codes: findings don't fail the job, tool errors still do.
+      # GH_TOKEN enables zizmor's online audits (read-only API lookups).
+      - name: Run zizmor
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          zizmor --no-exit-codes --format plain .github/workflows
+          zizmor --no-exit-codes --format sarif .github/workflows > zizmor.sarif
+
+      # A pull request from a fork gets a read-only token and can't upload; its
+      # findings are still in the log above.
+      - name: Upload results to code scanning
+        if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+        uses: github/codeql-action/upload-sarif@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
+        with:
+          sarif_file: zizmor.sarif
+          category: zizmor
+
+  pip-audit:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.11"
+
+      - name: Install package with dev extras
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e ".[dev]"
+
+      - name: Install pip-audit
+        run: python -m pip install pip-audit==2.10.1
+
+      # Audits everything installed, skipping the project itself (editable).
+      - name: Audit installed packages
+        run: python -m pip_audit --skip-editable
