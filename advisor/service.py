@@ -897,7 +897,8 @@ class Service:
             finally:
                 await self._close(comp)
             key = comp.own_pubkey_hex
-            assert key is not None              # open() succeeded, so SELF_INFO gave it
+            if key is None:                     # open() succeeded, so SELF_INFO should give it
+                raise Refused("Couldn't use Advisor's companion: it didn't report its own key.")
             # A2 (Revision 2): every login is tracked before the page may send it, whatever
             # the page says it will use: a "guest" password may be the admin one.
             try:
@@ -1735,7 +1736,8 @@ class Service:
         (C12): exactly "OK", stamped no earlier than this session's own login to the
         repeater, from the key the ledger entry is about."""
         own = comp.own_pubkey_hex
-        assert own is not None
+        if own is None:                         # never send a setperm without our own key
+            raise CompanionError("companion's own key is unknown")
         command = contracts.revoke_command(own)
         for attempt in ("setperm", "setperm.resend"):
             seq = None

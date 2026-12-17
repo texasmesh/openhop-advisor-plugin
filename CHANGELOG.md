@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### Fixed
+
+- If the companion ever fails to report its own key, logging in is refused
+  with a clear message, and removing access is skipped and retried later.
+  Before, this relied on a check that Python can be told to skip.
+
 ### Changed
 
 - New logo and icon, cut out on a transparent background so they sit on
