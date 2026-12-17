@@ -1,10 +1,21 @@
 name: Security
 
-# Advisory scans; neither job is a required check.
-#   zizmor    audits these workflows; findings go to the Security tab (code
-#             scanning) and the log, and don't fail the job.
-#   pip-audit checks the installed dependencies against known
-#             vulnerabilities, and fails when it finds one.
+# Advisory scans; none of these jobs is a required check.
+#   zizmor         audits the repository's GitHub configuration (workflows and
+#                  dependabot.yml) offline, with no token, on every run. Its SARIF
+#                  is written outside the checkout and handed to zizmor-upload,
+#                  so pull requests and main publish the same kind of results.
+#                  Findings don't fail the job; tool errors and unparsable
+#                  workflows do.
+#   zizmor-upload  the only job with security-events: write; it runs no scanner.
+#   zizmor-online  pushes to main and the weekly run only: every audit, including
+#                  the online ones (they need the read-only token). Medium and high findings
+#                  show as annotations on the run and fail this job, so a newly
+#                  vulnerable action is visible; nothing is uploaded from it.
+#   pip-audit      checks the installed dependencies against known
+#                  vulnerabilities, and fails when it finds one.
+# Scanner versions are pinned in .github/scanners/requirements.txt, which
+# Dependabot keeps current.
 
 on:
   pull_request:
@@ -24,7 +35,6 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: read
-      security-events: write
 
     steps:
       - name: Checkout
@@ -38,25 +48,102 @@ jobs:
           python-version: "3.11"
 
       - name: Install zizmor
-        run: python -m pip install zizmor==1.33.1
+        run: python -m pip install -c .github/scanners/requirements.txt zizmor
 
-      # --no-exit-codes: findings don't fail the job, tool errors still do.
-      # GH_TOKEN enables zizmor's online audits (read-only API lookups).
-      - name: Run zizmor
-        env:
-          GH_TOKEN: ${{ github.token }}
+      # --collect=all: also audit files a .gitignore would hide (GitHub still runs
+      # them). --strict-collection: a workflow zizmor can't parse fails the job
+      # instead of being skipped. --no-exit-codes: findings alone don't fail it.
+      # The SARIF goes to a fresh directory outside the checkout, so nothing a
+      # pull request commits can end up in the uploaded results.
+      - name: Run zizmor (offline)
         run: |
-          zizmor --no-exit-codes --format plain .github/workflows
-          zizmor --no-exit-codes --format sarif .github/workflows > zizmor.sarif
+          out="${RUNNER_TEMP}/zizmor-sarif"
+          rm -rf "${out}" && mkdir "${out}"
+          zizmor --offline --collect=all --strict-collection --no-exit-codes --format plain .
+          zizmor --offline --collect=all --strict-collection --no-exit-codes --format sarif . > "${out}/zizmor.sarif"
 
-      # A pull request from a fork gets a read-only token and can't upload; its
-      # findings are still in the log above.
+      - name: Keep the SARIF for the upload job
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: zizmor-sarif
+          path: ${{ runner.temp }}/zizmor-sarif/zizmor.sarif
+          # Long enough to re-run a failed upload job within GitHub's re-run window.
+          retention-days: 30
+          # A full re-run uploads the same name again in the same run.
+          overwrite: true
+
+  zizmor-upload:
+    needs: zizmor
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      security-events: write
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # Downloaded outside the checkout, so nothing the scanner produced lands
+      # in the workspace of this write-permission job. Retried once: the
+      # artifact can briefly read as missing right after the upload.
+      - name: Fetch the SARIF
+        id: fetch
+        continue-on-error: true
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: zizmor-sarif
+          path: ${{ runner.temp }}/sarif
+
+      - name: Wait before retrying
+        if: steps.fetch.outcome == 'failure'
+        run: sleep 15
+
+      - name: Fetch the SARIF (retry)
+        if: steps.fetch.outcome == 'failure'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: zizmor-sarif
+          path: ${{ runner.temp }}/sarif
+
+      # A pull request from a fork may get a token that can't upload; try anyway
+      # and don't fail the run if it's refused (its findings are in the log).
       - name: Upload results to code scanning
-        if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+        continue-on-error: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository }}
         uses: github/codeql-action/upload-sarif@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
         with:
-          sarif_file: zizmor.sarif
+          sarif_file: ${{ runner.temp }}/sarif/zizmor.sarif
           category: zizmor
+
+  zizmor-online:
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.11"
+
+      - name: Install zizmor
+        run: python -m pip install -c .github/scanners/requirements.txt zizmor
+
+      # Every audit, including the online ones (known-vulnerable actions,
+      # impostor commits and the like), which need this job's read-only token.
+      # Medium and high findings become run annotations and fail the job
+      # (it's advisory, not required).
+      - name: Run zizmor (online)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: zizmor --collect=all --strict-collection --min-severity medium --format github .
 
   pip-audit:
     runs-on: ubuntu-latest
@@ -82,7 +169,7 @@ jobs:
           python -m pip install -e ".[dev]"
 
       - name: Install pip-audit
-        run: python -m pip install pip-audit==2.10.1
+        run: python -m pip install -c .github/scanners/requirements.txt pip-audit
 
       # Audits everything installed, skipping the project itself (editable).
       - name: Audit installed packages

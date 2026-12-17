@@ -1,0 +1,3 @@
+# Security scanners used by .github/workflows/security.yml; Dependabot updates these.
+zizmor==1.33.1
+pip-audit==2.10.1
