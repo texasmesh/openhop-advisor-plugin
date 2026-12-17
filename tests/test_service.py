@@ -2363,3 +2363,35 @@ def test_reach_timeouts_are_not_retried(openhop, fixture_scope):
         await wait_review(service)
         assert fixture_scope.calls.count("reach") == 1
     with_fake(t, openhop, context=CS_ON)
+
+
+# --------------------------------------------------------------------------------------
+# a missing own key fails closed (explicit checks, not asserts: python -O drops those)
+# --------------------------------------------------------------------------------------
+
+def test_prepare_refuses_when_the_companion_gave_no_own_key(openhop, monkeypatch):
+    real_open = AdvisorCompanion.open
+
+    async def open_without_key(self):
+        info = await real_open(self)
+        self.own_pubkey_hex = None
+        return info
+    monkeypatch.setattr(AdvisorCompanion, "open", open_without_key)
+
+    async def t(service, fake, rep):
+        result = await cmd(service, "prepare", {"pubkey": T, "name": "Hilltop", "admin": True})
+        assert result["ok"] is False and "own key" in result["error"]
+        assert ledger(openhop) == []
+        assert T not in service._prepared
+        assert fake.mesh_frames() == []
+    with_fake(t, openhop)
+
+
+def test_setperm_without_an_own_key_sends_nothing(openhop):
+    async def main():
+        service = make(openhop)
+        comp = service._companion("127.0.0.1", 1, C.REVOKE_BUDGET)    # never opened: no key
+        with pytest.raises(service_mod.CompanionError):
+            await service._setperm(comp, T, None, None)
+        assert comp.mesh_requests == 0
+    asyncio.run(main())
