@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+
+- New logo and icon, cut out on a transparent background so they sit on
+  light and dark pages alike.
+
 ## 1.0.1
 
 Repository moved to github.com/texasmesh; links updated. Catalogue category is now monitoring. No functional change.
