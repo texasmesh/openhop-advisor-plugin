@@ -74,9 +74,11 @@ jobs:
         with:
           python-version: "3.11"
 
+      # The runner's preinstalled pip and setuptools aren't shipped; update
+      # them so the audit reports what the project brings in.
       - name: Install package with dev extras
         run: |
-          python -m pip install --upgrade pip
+          python -m pip install --upgrade pip setuptools
           python -m pip install -e ".[dev]"
 
       - name: Install pip-audit
