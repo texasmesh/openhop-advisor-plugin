@@ -9,8 +9,9 @@ name: Security
 #                  workflows do.
 #   zizmor-upload  the only job with security-events: write; it runs no scanner.
 #   zizmor-online  pushes to main and the weekly run only: the online audits
-#                  (they need the read-only token), reported in the log; nothing
-#                  is uploaded from it.
+#                  (they need the read-only token). Medium and high findings
+#                  show as annotations on the run and fail this job, so a newly
+#                  vulnerable action is visible; nothing is uploaded from it.
 #   pip-audit      checks the installed dependencies against known
 #                  vulnerabilities, and fails when it finds one.
 # Scanner versions are pinned in .github/scanners/requirements.txt, which
@@ -133,11 +134,12 @@ jobs:
         run: python -m pip install -c .github/scanners/requirements.txt zizmor
 
       # The online audits (known-vulnerable actions, impostor commits and the
-      # like) need a token: this job's read-only one. Results are in this log.
+      # like) need a token: this job's read-only one. Medium and high findings
+      # become run annotations and fail the job (it's advisory, not required).
       - name: Run zizmor (online)
         env:
           GH_TOKEN: ${{ github.token }}
-        run: zizmor --strict-collection --no-exit-codes --format plain .
+        run: zizmor --strict-collection --min-severity medium --format github .
 
   pip-audit:
     runs-on: ubuntu-latest
