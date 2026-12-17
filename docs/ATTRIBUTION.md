@@ -50,7 +50,8 @@ loads no web fonts or scripts from other sites.
 
 ## Icon
 
-The icon (`ui/icon.png`) is the starter template's placeholder (a plug). It is part of this project, under its license.
+The Advisor logo (`docs/logo.png`) and icon (`ui/icon.png`) were provided
+by the project owner. They are part of this project, under its license.
 
 ## Acknowledgements
 
