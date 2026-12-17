@@ -2,14 +2,15 @@ name: Security
 
 # Advisory scans; none of these jobs is a required check.
 #   zizmor         audits the repository's GitHub configuration (workflows and
-#                  dependabot.yml). Every run does an offline audit (code
-#                  scanning category "zizmor-offline", so pull requests and main
-#                  compare like with like). Pushes to main and the weekly run
-#                  also do an online audit with the read-only token (category
-#                  "zizmor"); pull requests get no token. Findings go to the log
-#                  and, through zizmor-upload, to the Security tab. They don't
-#                  fail the job; tool errors and unparsable workflows do.
+#                  dependabot.yml) offline, with no token, on every run. Its SARIF
+#                  is written outside the checkout and handed to zizmor-upload,
+#                  so pull requests and main publish the same kind of results.
+#                  Findings don't fail the job; tool errors and unparsable
+#                  workflows do.
 #   zizmor-upload  the only job with security-events: write; it runs no scanner.
+#   zizmor-online  pushes to main and the weekly run only: the online audits
+#                  (they need the read-only token), reported in the log; nothing
+#                  is uploaded from it.
 #   pip-audit      checks the installed dependencies against known
 #                  vulnerabilities, and fails when it finds one.
 # Scanner versions are pinned in .github/scanners/requirements.txt, which
@@ -50,28 +51,20 @@ jobs:
 
       # --strict-collection: a workflow zizmor can't parse fails the job instead
       # of being skipped. --no-exit-codes: findings alone don't fail it.
-      # On pull requests zizmor gets no token and runs offline: GitHub accepts
-      # SARIF uploads from a pull_request token even when it is read-only, so
-      # the scanner must not hold one there. Pushes to main and the weekly run
-      # pass the read-only token for the online audits.
-      - name: Run zizmor
-        env:
-          GH_TOKEN: ${{ github.event_name != 'pull_request' && github.token || '' }}
+      # The SARIF goes to a fresh directory outside the checkout, so nothing a
+      # pull request commits can end up in the uploaded results.
+      - name: Run zizmor (offline)
         run: |
-          mkdir -p sarif
-          if [[ -z "${GH_TOKEN}" ]]; then unset GH_TOKEN; fi
+          out="${RUNNER_TEMP}/zizmor-sarif"
+          rm -rf "${out}" && mkdir "${out}"
           zizmor --offline --strict-collection --no-exit-codes --format plain .
-          zizmor --offline --strict-collection --no-exit-codes --format sarif . > sarif/zizmor-offline.sarif
-          if [[ -n "${GH_TOKEN:-}" ]]; then
-            zizmor --strict-collection --no-exit-codes --format plain .
-            zizmor --strict-collection --no-exit-codes --format sarif . > sarif/zizmor-online.sarif
-          fi
+          zizmor --offline --strict-collection --no-exit-codes --format sarif . > "${out}/zizmor.sarif"
 
       - name: Keep the SARIF for the upload job
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: zizmor-sarif
-          path: sarif/
+          path: ${{ runner.temp }}/zizmor-sarif/zizmor.sarif
           # Long enough to re-run a failed upload job within GitHub's re-run window.
           retention-days: 30
 
@@ -110,28 +103,41 @@ jobs:
           name: zizmor-sarif
           path: ${{ runner.temp }}/sarif
 
-      - name: Which results are there
-        id: files
-        run: |
-          if [[ -f "${RUNNER_TEMP}/sarif/zizmor-online.sarif" ]]; then
-            echo "online=true" >> "${GITHUB_OUTPUT}"
-          fi
-
       # A pull request from a fork may get a token that can't upload; try anyway
       # and don't fail the run if it's refused (its findings are in the log).
-      - name: Upload offline results
+      - name: Upload results to code scanning
         continue-on-error: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository }}
         uses: github/codeql-action/upload-sarif@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
         with:
-          sarif_file: ${{ runner.temp }}/sarif/zizmor-offline.sarif
-          category: zizmor-offline
-
-      - name: Upload online results
-        if: steps.files.outputs.online == 'true'
-        uses: github/codeql-action/upload-sarif@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
-        with:
-          sarif_file: ${{ runner.temp }}/sarif/zizmor-online.sarif
+          sarif_file: ${{ runner.temp }}/sarif/zizmor.sarif
           category: zizmor
+
+  zizmor-online:
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.11"
+
+      - name: Install zizmor
+        run: python -m pip install -c .github/scanners/requirements.txt zizmor
+
+      # The online audits (known-vulnerable actions, impostor commits and the
+      # like) need a token: this job's read-only one. Results are in this log.
+      - name: Run zizmor (online)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: zizmor --strict-collection --no-exit-codes --format plain .
 
   pip-audit:
     runs-on: ubuntu-latest
