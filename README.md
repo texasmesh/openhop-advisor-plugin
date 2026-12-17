@@ -109,6 +109,10 @@ python3 scripts/dev_ui.py
 
 `scripts/dev_ui.py` serves the page locally for working on it. [docs/DESIGN.md](docs/DESIGN.md) explains how Advisor works and why, [docs/CONTRACT.md](docs/CONTRACT.md) describes its config and commands, and [docs/ATTRIBUTION.md](docs/ATTRIBUTION.md) lists licences and credits. To list a release in a catalogue, see [docs/CATALOGUE.md](docs/CATALOGUE.md).
 
+## Support
+
+If Advisor is useful to you, you can [buy me a coffee](https://buymeacoffee.com/zfouts).
+
 ## License
 
 MIT. See [LICENSE](LICENSE).
